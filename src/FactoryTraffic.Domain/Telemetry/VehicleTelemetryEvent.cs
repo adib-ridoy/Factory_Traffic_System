@@ -28,9 +28,14 @@ public sealed record VehicleTelemetryEvent
             throw new ArgumentOutOfRangeException(nameof(eventType));
         }
 
-        if (sequenceNo < 0)
+        if (sequenceNo <= 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(sequenceNo), "Sequence number cannot be negative.");
+            throw new ArgumentOutOfRangeException(nameof(sequenceNo), "Sequence number must be positive.");
+        }
+
+        if (occurredAt == default)
+        {
+            throw new ArgumentOutOfRangeException(nameof(occurredAt), "Occurrence time must be specified.");
         }
 
         EventId = eventId.Trim();

@@ -23,6 +23,7 @@ builder.Services.AddSingleton<JunctionStateMachine>();
 builder.Services.AddSingleton<JunctionRuntimeStore>();
 builder.Services.AddSingleton<IJunctionRuntimeStore>(services =>
     services.GetRequiredService<JunctionRuntimeStore>());
+builder.Services.AddScoped<ITelemetryIngestionService, TelemetryIngestionService>();
 builder.Services.AddHostedService<JunctionTransitionWorker>();
 
 var app = builder.Build();
@@ -40,3 +41,5 @@ app.UseAuthorization();
 app.MapControllers();
 
 app.Run();
+
+public partial class Program { }

@@ -5,6 +5,7 @@
     <Project Path="src/FactoryTraffic.Infrastructure/FactoryTraffic.Infrastructure.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/FactoryTraffic.Api.Tests/FactoryTraffic.Api.Tests.csproj" />
     <Project Path="tests/FactoryTraffic.Domain.Tests/FactoryTraffic.Domain.Tests.csproj" />
   </Folder>
 </Solution>

@@ -160,8 +160,26 @@ public sealed class JunctionDomainModelTests
             VehicleType.Emergency,
             "loading-bay",
             TelemetryEventType.VehicleCleared,
+            0,
+            eventTime));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new VehicleTelemetryEvent(
+            "event-3",
+            "junction-b",
+            "vehicle-42",
+            VehicleType.Emergency,
+            "loading-bay",
+            TelemetryEventType.VehicleCleared,
             -1,
             eventTime));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new VehicleTelemetryEvent(
+            "event-4",
+            "junction-b",
+            "vehicle-42",
+            VehicleType.Emergency,
+            "loading-bay",
+            TelemetryEventType.VehicleCleared,
+            1,
+            default));
     }
 
     private static JunctionConfiguration CreateFourWayConfiguration() => new(

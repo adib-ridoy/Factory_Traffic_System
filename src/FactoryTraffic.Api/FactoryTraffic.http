@@ -43,3 +43,78 @@ Content-Type: application/json
 
 ### Read current junction state
 GET {{baseUrl}}/api/junctions/junction-a
+
+### Record a vehicle arrival
+POST {{baseUrl}}/api/telemetry/events
+Content-Type: application/json
+
+{
+  "eventId": "vehicle-42-arrived-1",
+  "junctionId": "junction-a",
+  "vehicleId": "vehicle-42",
+  "vehicleType": "TRUCK",
+  "direction": "north",
+  "eventType": "VEHICLE_ARRIVED",
+  "sequenceNo": 1,
+  "occurredAt": "2026-12-06T16:00:00Z"
+}
+
+### Retry the same event (200, IsDuplicate=true; queue is unchanged)
+POST {{baseUrl}}/api/telemetry/events
+Content-Type: application/json
+
+{
+  "eventId": "vehicle-42-arrived-1",
+  "junctionId": "junction-a",
+  "vehicleId": "vehicle-42",
+  "vehicleType": "TRUCK",
+  "direction": "north",
+  "eventType": "VEHICLE_ARRIVED",
+  "sequenceNo": 1,
+  "occurredAt": "2026-12-06T16:00:00Z"
+}
+
+### Record a vehicle clearance
+POST {{baseUrl}}/api/telemetry/events
+Content-Type: application/json
+
+{
+  "eventId": "vehicle-42-cleared-2",
+  "junctionId": "junction-a",
+  "vehicleId": "vehicle-42",
+  "vehicleType": "TRUCK",
+  "direction": "north",
+  "eventType": "VEHICLE_CLEARED",
+  "sequenceNo": 2,
+  "occurredAt": "2026-12-06T16:01:00Z"
+}
+
+### Out-of-order sequence (409 Conflict; ignored)
+POST {{baseUrl}}/api/telemetry/events
+Content-Type: application/json
+
+{
+  "eventId": "vehicle-42-stale-1",
+  "junctionId": "junction-a",
+  "vehicleId": "vehicle-42",
+  "vehicleType": "TRUCK",
+  "direction": "north",
+  "eventType": "VEHICLE_ARRIVED",
+  "sequenceNo": 1,
+  "occurredAt": "2026-12-06T16:00:30Z"
+}
+
+### Invalid event type (400 Bad Request)
+POST {{baseUrl}}/api/telemetry/events
+Content-Type: application/json
+
+{
+  "eventId": "vehicle-42-invalid",
+  "junctionId": "junction-a",
+  "vehicleId": "vehicle-42",
+  "vehicleType": "TRUCK",
+  "direction": "north",
+  "eventType": "VEHICLE_STOPPED",
+  "sequenceNo": 3,
+  "occurredAt": "2026-12-06T16:02:00Z"
+}

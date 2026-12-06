@@ -1,0 +1,210 @@
+using System.Data;
+using FactoryTraffic.Domain.Enums;
+using FactoryTraffic.Domain.Telemetry;
+using FactoryTraffic.Infrastructure.Persistence;
+using FactoryTraffic.Infrastructure.Persistence.Entities;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+
+namespace FactoryTraffic.Api.Services;
+
+public sealed class TelemetryIngestionService(
+    FactoryTrafficDbContext dbContext,
+    IJunctionRuntimeStore runtimeStore) : ITelemetryIngestionService
+{
+    public async Task<TelemetryIngestionResult> IngestAsync(
+        VehicleTelemetryEvent telemetryEvent,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(telemetryEvent);
+        var receivedAt = DateTimeOffset.UtcNow;
+
+        var junctionState = runtimeStore.Find(telemetryEvent.JunctionId);
+        if (junctionState is null)
+        {
+            return Result(TelemetryIngestionStatus.JunctionNotFound);
+        }
+
+        var canonicalDirection = junctionState.Configuration.Directions.FirstOrDefault(direction =>
+            string.Equals(direction, telemetryEvent.Direction, StringComparison.OrdinalIgnoreCase));
+        if (canonicalDirection is null)
+        {
+            return Result(TelemetryIngestionStatus.InvalidDirection);
+        }
+
+        var canonicalEvent = new VehicleTelemetryEvent(
+            telemetryEvent.EventId,
+            junctionState.JunctionId,
+            telemetryEvent.VehicleId,
+            telemetryEvent.VehicleType,
+            canonicalDirection,
+            telemetryEvent.EventType,
+            telemetryEvent.SequenceNo,
+            NormalizeTimestamp(telemetryEvent.OccurredAt));
+
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(
+            IsolationLevel.ReadCommitted,
+            cancellationToken);
+
+        await dbContext.Database.ExecuteSqlInterpolatedAsync(
+            $"""
+            INSERT INTO "Junctions" ("Id", "Name", "IsEnabled", "CreatedAt")
+            VALUES ({junctionState.JunctionId}, {junctionState.Configuration.Name}, TRUE, {receivedAt})
+            ON CONFLICT ("Id") DO NOTHING
+            """,
+            cancellationToken);
+
+        var existingEvent = await dbContext.TelemetryEvents
+            .AsNoTracking()
+            .SingleOrDefaultAsync(
+                storedEvent => storedEvent.EventId == canonicalEvent.EventId,
+                cancellationToken);
+        if (existingEvent is not null)
+        {
+            var status = Matches(existingEvent, canonicalEvent)
+                ? TelemetryIngestionStatus.Duplicate
+                : TelemetryIngestionStatus.EventIdConflict;
+            var currentCount = await GetQueueCountAsync(canonicalEvent, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return new TelemetryIngestionResult(status, currentCount, receivedAt);
+        }
+
+        await dbContext.Database.ExecuteSqlInterpolatedAsync(
+            $"""
+            INSERT INTO "VehicleSequenceCursors" ("JunctionId", "VehicleId", "LastSequenceNo", "UpdatedAt")
+            VALUES ({canonicalEvent.JunctionId}, {canonicalEvent.VehicleId}, 0, {receivedAt})
+            ON CONFLICT ("JunctionId", "VehicleId") DO NOTHING
+            """,
+            cancellationToken);
+
+        var cursor = await dbContext.VehicleSequenceCursors
+            .FromSqlInterpolated(
+                $"""
+                SELECT * FROM "VehicleSequenceCursors"
+                WHERE "JunctionId" = {canonicalEvent.JunctionId}
+                  AND "VehicleId" = {canonicalEvent.VehicleId}
+                FOR UPDATE
+                """)
+            .SingleAsync(cancellationToken);
+
+        existingEvent = await dbContext.TelemetryEvents
+            .AsNoTracking()
+            .SingleOrDefaultAsync(
+                storedEvent => storedEvent.EventId == canonicalEvent.EventId,
+                cancellationToken);
+        if (existingEvent is not null)
+        {
+            var status = Matches(existingEvent, canonicalEvent)
+                ? TelemetryIngestionStatus.Duplicate
+                : TelemetryIngestionStatus.EventIdConflict;
+            var currentCount = await GetQueueCountAsync(canonicalEvent, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return new TelemetryIngestionResult(status, currentCount, receivedAt);
+        }
+
+        if (canonicalEvent.SequenceNo <= cursor.LastSequenceNo)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return Result(TelemetryIngestionStatus.StaleSequence);
+        }
+
+        var persistedEvent = new TelemetryEvent
+        {
+            EventId = canonicalEvent.EventId,
+            JunctionId = canonicalEvent.JunctionId,
+            VehicleId = canonicalEvent.VehicleId,
+            EventType = canonicalEvent.EventType.ToString(),
+            VehicleType = canonicalEvent.VehicleType.ToString(),
+            Direction = canonicalEvent.Direction,
+            SequenceNo = canonicalEvent.SequenceNo,
+            OccurredAt = canonicalEvent.OccurredAt,
+            ReceivedAt = receivedAt
+        };
+        dbContext.TelemetryEvents.Add(persistedEvent);
+
+        cursor.LastSequenceNo = canonicalEvent.SequenceNo;
+        cursor.UpdatedAt = receivedAt;
+
+        var queueDelta = canonicalEvent.EventType == TelemetryEventType.VehicleArrived ? 1 : -1;
+        await dbContext.Database.ExecuteSqlInterpolatedAsync(
+            $"""
+            INSERT INTO "Queues" ("JunctionId", "Direction", "VehicleType", "QueueCount", "UpdatedAt")
+            VALUES (
+                {canonicalEvent.JunctionId},
+                {canonicalEvent.Direction},
+                {canonicalEvent.VehicleType.ToString()},
+                GREATEST({queueDelta}, 0),
+                {receivedAt})
+            ON CONFLICT ("JunctionId", "Direction", "VehicleType")
+            DO UPDATE SET
+                "QueueCount" = GREATEST("Queues"."QueueCount" + {queueDelta}, 0),
+                "UpdatedAt" = {receivedAt}
+            """,
+            cancellationToken);
+
+        try
+        {
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException exception) when (
+            exception.InnerException is PostgresException
+            {
+                SqlState: PostgresErrorCodes.UniqueViolation
+            })
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            await transaction.DisposeAsync();
+            dbContext.ChangeTracker.Clear();
+
+            var winner = await dbContext.TelemetryEvents
+                .AsNoTracking()
+                .SingleOrDefaultAsync(
+                    storedEvent => storedEvent.EventId == canonicalEvent.EventId,
+                    cancellationToken);
+            if (winner is not null)
+            {
+                var duplicateStatus = Matches(winner, canonicalEvent)
+                    ? TelemetryIngestionStatus.Duplicate
+                    : TelemetryIngestionStatus.EventIdConflict;
+                var currentCount = await GetQueueCountAsync(canonicalEvent, cancellationToken);
+                return new TelemetryIngestionResult(duplicateStatus, currentCount, receivedAt);
+            }
+
+            return Result(TelemetryIngestionStatus.StaleSequence);
+        }
+
+        var queueCount = await GetQueueCountAsync(canonicalEvent, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return new TelemetryIngestionResult(TelemetryIngestionStatus.Accepted, queueCount, receivedAt);
+
+        TelemetryIngestionResult Result(TelemetryIngestionStatus status) =>
+            new(status, 0, receivedAt);
+    }
+
+    private async Task<int> GetQueueCountAsync(
+        VehicleTelemetryEvent telemetryEvent,
+        CancellationToken cancellationToken) =>
+        await dbContext.Queues
+            .AsNoTracking()
+            .Where(queue =>
+                queue.JunctionId == telemetryEvent.JunctionId &&
+                queue.Direction == telemetryEvent.Direction &&
+                queue.VehicleType == telemetryEvent.VehicleType.ToString())
+            .Select(queue => queue.QueueCount)
+            .SingleOrDefaultAsync(cancellationToken);
+
+    private static bool Matches(TelemetryEvent storedEvent, VehicleTelemetryEvent telemetryEvent) =>
+        storedEvent.JunctionId == telemetryEvent.JunctionId &&
+        storedEvent.VehicleId == telemetryEvent.VehicleId &&
+        storedEvent.EventType == telemetryEvent.EventType.ToString() &&
+        storedEvent.VehicleType == telemetryEvent.VehicleType.ToString() &&
+        storedEvent.Direction == telemetryEvent.Direction &&
+        storedEvent.SequenceNo == telemetryEvent.SequenceNo &&
+        storedEvent.OccurredAt == telemetryEvent.OccurredAt;
+
+    private static DateTimeOffset NormalizeTimestamp(DateTimeOffset occurredAt)
+    {
+        var utcTicks = occurredAt.ToUniversalTime().Ticks;
+        return new DateTimeOffset(utcTicks - utcTicks % 10, TimeSpan.Zero);
+    }
+}
