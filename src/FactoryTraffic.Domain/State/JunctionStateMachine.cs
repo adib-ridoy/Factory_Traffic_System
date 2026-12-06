@@ -24,6 +24,25 @@ public sealed class JunctionStateMachine
         };
     }
 
+    public JunctionRuntimeState RequestScheduledMovementGroup(
+        JunctionRuntimeState state,
+        string movementGroupId,
+        DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentException.ThrowIfNullOrWhiteSpace(movementGroupId);
+        if (state.Mode != JunctionMode.Automatic)
+        {
+            throw new InvalidOperationException("Scheduled movement requests require automatic mode.");
+        }
+
+        return ApplyMovementGroupRequest(
+            state,
+            movementGroupId,
+            JunctionMode.Automatic,
+            now);
+    }
+
     public JunctionRuntimeState ReportControllerSignals(
         JunctionRuntimeState state,
         SignalPlan actualSignals,
@@ -148,18 +167,27 @@ public sealed class JunctionStateMachine
 
         var targetGroupId = command.MovementGroupId
             ?? throw new ArgumentException("A manual green request must specify a movement group.", nameof(command));
+        return ApplyMovementGroupRequest(state, targetGroupId, JunctionMode.Manual, now);
+    }
+
+    private static JunctionRuntimeState ApplyMovementGroupRequest(
+        JunctionRuntimeState state,
+        string targetGroupId,
+        JunctionMode requestedMode,
+        DateTimeOffset now)
+    {
         var targetGroup = state.Configuration.MovementGroups.SingleOrDefault(group =>
             string.Equals(group.Id, targetGroupId, StringComparison.OrdinalIgnoreCase))
             ?? throw new ArgumentException(
                 $"Movement group '{targetGroupId}' is not configured for junction '{state.JunctionId}'.",
-                nameof(command));
+                nameof(targetGroupId));
 
         if (state.CurrentPhase == SignalPhase.Green &&
             string.Equals(state.ActiveMovementGroupId, targetGroup.Id, StringComparison.OrdinalIgnoreCase))
         {
             return Copy(
                 state,
-                mode: JunctionMode.Manual,
+                mode: requestedMode,
                 phase: state.CurrentPhase,
                 activeGroupId: state.ActiveMovementGroupId,
                 desiredSignals: state.DesiredSignals,
@@ -176,7 +204,7 @@ public sealed class JunctionStateMachine
                 ?? throw new InvalidOperationException("A green phase must have an active movement group.");
             return Copy(
                 state,
-                mode: JunctionMode.Manual,
+                mode: requestedMode,
                 phase: SignalPhase.Yellow,
                 activeGroupId: activeGroupId,
                 desiredSignals: SignalPlan.ForMovementGroup(state.Configuration, activeGroupId, SignalColor.Yellow),
@@ -191,7 +219,7 @@ public sealed class JunctionStateMachine
         {
             return Copy(
                 state,
-                mode: JunctionMode.Manual,
+                mode: requestedMode,
                 phase: state.CurrentPhase,
                 activeGroupId: state.ActiveMovementGroupId,
                 desiredSignals: state.DesiredSignals,
@@ -208,7 +236,7 @@ public sealed class JunctionStateMachine
             SignalPlansMatch(allRedPlan, state.ActualSignals.Signals);
         return Copy(
             state,
-            mode: JunctionMode.Manual,
+            mode: requestedMode,
             phase: SignalPhase.AllRed,
             activeGroupId: state.ActiveMovementGroupId,
             desiredSignals: allRedPlan,
