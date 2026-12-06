@@ -24,6 +24,16 @@ public sealed class JunctionTransitionWorker(
             {
                 logger.LogInformation("Advanced {TransitionCount} junction transition(s).", advancedCount);
             }
+
+            var expiredCommandCount = await runtimeStore.ExpirePendingControllerCommandsAsync(
+                DateTimeOffset.UtcNow,
+                stoppingToken);
+            if (expiredCommandCount > 0)
+            {
+                logger.LogWarning(
+                    "Timed out {ControllerCommandCount} controller command(s).",
+                    expiredCommandCount);
+            }
         }
     }
 }

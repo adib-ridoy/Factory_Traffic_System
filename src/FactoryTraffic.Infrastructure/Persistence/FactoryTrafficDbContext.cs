@@ -33,6 +33,7 @@ public sealed class FactoryTrafficDbContext(DbContextOptions<FactoryTrafficDbCon
             entity.Property(state => state.CurrentPhase).HasMaxLength(32).IsRequired();
             entity.Property(state => state.ActiveMovementGroupId).HasMaxLength(100);
             entity.Property(state => state.PendingMovementGroupId).HasMaxLength(100);
+            entity.Property(state => state.ManualOverrideExpiresAt);
             entity.Property(state => state.DesiredSignalsJson).HasColumnType("jsonb");
             entity.Property(state => state.ActualSignalsJson).HasColumnType("jsonb");
             entity.Property(state => state.ControllerStatus).HasMaxLength(32).IsRequired();

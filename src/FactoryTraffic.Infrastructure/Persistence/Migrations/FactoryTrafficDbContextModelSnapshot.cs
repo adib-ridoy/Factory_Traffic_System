@@ -185,10 +185,16 @@ namespace FactoryTraffic.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("jsonb");
 
+                    b.Property<DateTimeOffset?>("ManualOverrideExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("Mode")
                         .IsRequired()
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)");
+
+                    b.Property<Guid?>("PendingControllerCommandId")
+                        .HasColumnType("uuid");
 
                     b.Property<string>("PendingMovementGroupId")
                         .HasMaxLength(100)

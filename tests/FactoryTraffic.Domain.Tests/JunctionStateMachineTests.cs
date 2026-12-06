@@ -190,6 +190,63 @@ public sealed class JunctionStateMachineTests
             DateTimeOffset.UtcNow));
     }
 
+    [Fact]
+    public void ManualOverrideExpiresAfterFiveMinutesWithoutChangingSignals()
+    {
+        var now = new DateTimeOffset(2026, 12, 6, 12, 0, 0, TimeSpan.Zero);
+        var manual = _stateMachine.ApplyCommand(
+            new JunctionRuntimeState(_configuration),
+            JunctionCommand.ManualGreenRequest("north-south"),
+            now);
+
+        var expired = _stateMachine.AdvanceTransition(
+            manual,
+            now + JunctionStateMachine.ManualOverrideDuration);
+
+        Assert.Equal(now.AddMinutes(5), manual.ManualOverrideExpiresAt);
+        Assert.Equal(JunctionMode.Automatic, expired.Mode);
+        Assert.Null(expired.ManualOverrideExpiresAt);
+        Assert.Equal(manual.CurrentPhase, expired.CurrentPhase);
+        Assert.Equal(manual.DesiredSignals.Signals, expired.DesiredSignals.Signals);
+    }
+
+    [Fact]
+    public void EmergencyRequestOverridesManualModeAndClearsManualLeaseWhenEnded()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var manual = _stateMachine.ApplyCommand(
+            new JunctionRuntimeState(_configuration),
+            JunctionCommand.ManualGreenRequest("north-south"),
+            now);
+
+        var emergency = _stateMachine.RequestEmergencyMovementGroup(
+            manual,
+            "east-west",
+            now.AddSeconds(1));
+        var automatic = _stateMachine.EndEmergency(emergency, now.AddSeconds(2));
+
+        Assert.Equal(JunctionMode.Emergency, emergency.Mode);
+        Assert.Null(emergency.ManualOverrideExpiresAt);
+        Assert.Equal("east-west", emergency.PendingMovementGroupId);
+        Assert.Equal(JunctionMode.Automatic, automatic.Mode);
+        Assert.Null(automatic.ManualOverrideExpiresAt);
+        Assert.Equal("east-west", automatic.PendingMovementGroupId);
+    }
+
+    [Fact]
+    public void ControllerFailureUsesAllRedDesiredStateAndUnknownActualState()
+    {
+        var failed = _stateMachine.ReportControllerFailure(
+            CreateNorthSouthGreenState(),
+            isOffline: true,
+            DateTimeOffset.UtcNow);
+
+        Assert.Equal(JunctionMode.Degraded, failed.Mode);
+        Assert.Equal(ControllerStatus.Offline, failed.ControllerStatus);
+        Assert.False(failed.ActualSignals.IsKnown);
+        Assert.All(failed.DesiredSignals.Signals.Values, color => Assert.Equal(SignalColor.Red, color));
+    }
+
     private JunctionRuntimeState CreateNorthSouthGreenState()
     {
         var greenSignals = SignalPlan.ForMovementGroup(

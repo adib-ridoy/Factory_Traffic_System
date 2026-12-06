@@ -113,5 +113,7 @@ public sealed class JunctionCommandsController(IJunctionRuntimeStore runtimeStor
         state.DesiredSignals.Signals,
         state.ActualSignals.Signals?.Signals,
         state.ControllerStatus,
-        state.TransitionDeadlineAt);
+        state.TransitionDeadlineAt,
+        state.ManualOverrideExpiresAt,
+        state.PendingControllerCommandId);
 }

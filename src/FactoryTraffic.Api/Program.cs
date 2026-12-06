@@ -25,6 +25,11 @@ builder.Services.AddSingleton<IJunctionRuntimeStore>(services =>
     services.GetRequiredService<JunctionRuntimeStore>());
 builder.Services.AddScoped<ITelemetryIngestionService, TelemetryIngestionService>();
 builder.Services.AddScoped<IAuditHistoryService, AuditHistoryService>();
+builder.Services.AddSingleton<DelayedControllerAckWorker>();
+builder.Services.AddSingleton<IDelayedControllerAckScheduler>(services =>
+    services.GetRequiredService<DelayedControllerAckWorker>());
+builder.Services.AddHostedService(services =>
+    services.GetRequiredService<DelayedControllerAckWorker>());
 builder.Services.AddHostedService<JunctionTransitionWorker>();
 
 var app = builder.Build();

@@ -41,6 +41,43 @@ Content-Type: application/json
   "command": "RETURN_TO_AUTOMATIC"
 }
 
+### Simulate the controller acknowledging the pending signal plan
+POST {{baseUrl}}/api/controller/ack
+Content-Type: application/json
+
+{
+  "junctionId": "junction-a",
+  "status": "ACK"
+}
+
+### Simulate a NACK (the junction enters DEGRADED and actual signals become unknown)
+POST {{baseUrl}}/api/controller/ack
+Content-Type: application/json
+
+{
+  "junctionId": "junction-a",
+  "status": "NACK"
+}
+
+### Simulate a delayed ACK (202 Accepted; processed by the background worker)
+POST {{baseUrl}}/api/controller/ack
+Content-Type: application/json
+
+{
+  "junctionId": "junction-a",
+  "status": "DELAYED_ACK",
+  "delaySeconds": 3
+}
+
+### Simulate an OFFLINE controller
+POST {{baseUrl}}/api/controller/ack
+Content-Type: application/json
+
+{
+  "junctionId": "junction-a",
+  "status": "OFFLINE"
+}
+
 ### Read current junction state
 GET {{baseUrl}}/api/junctions/junction-a
 

@@ -7,6 +7,7 @@ public sealed class JunctionStateMachine
 {
     private static readonly TimeSpan YellowClearance = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan AllRedClearance = TimeSpan.FromSeconds(2);
+    public static readonly TimeSpan ManualOverrideDuration = TimeSpan.FromMinutes(5);
 
     public JunctionRuntimeState ApplyCommand(
         JunctionRuntimeState state,
@@ -43,6 +44,65 @@ public sealed class JunctionStateMachine
             now);
     }
 
+    public JunctionRuntimeState RequestEmergencyMovementGroup(
+        JunctionRuntimeState state,
+        string movementGroupId,
+        DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentException.ThrowIfNullOrWhiteSpace(movementGroupId);
+        if (state.Mode == JunctionMode.Degraded)
+        {
+            throw new InvalidOperationException("Emergency movement requests cannot clear a degraded junction.");
+        }
+
+        return ApplyMovementGroupRequest(
+            state,
+            movementGroupId,
+            JunctionMode.Emergency,
+            now);
+    }
+
+    public JunctionRuntimeState EndEmergency(JunctionRuntimeState state, DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        if (state.Mode != JunctionMode.Emergency)
+        {
+            return state;
+        }
+
+        return Copy(
+            state,
+            mode: JunctionMode.Automatic,
+            phase: state.CurrentPhase,
+            activeGroupId: state.ActiveMovementGroupId,
+            desiredSignals: state.DesiredSignals,
+            actualSignals: state.ActualSignals,
+            controllerStatus: state.ControllerStatus,
+            transitionDeadlineAt: state.TransitionDeadlineAt,
+            pendingGroupId: state.PendingMovementGroupId,
+            updatedAt: now);
+    }
+
+    public JunctionRuntimeState ReportControllerFailure(
+        JunctionRuntimeState state,
+        bool isOffline,
+        DateTimeOffset reportedAt)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        return Copy(
+            state,
+            mode: JunctionMode.Degraded,
+            phase: SignalPhase.AllRed,
+            activeGroupId: null,
+            desiredSignals: SignalPlan.AllRed(state.Configuration.Directions),
+            actualSignals: ActualSignalSnapshot.Unknown,
+            controllerStatus: isOffline ? ControllerStatus.Offline : ControllerStatus.Degraded,
+            transitionDeadlineAt: null,
+            pendingGroupId: null,
+            updatedAt: reportedAt);
+    }
+
     public JunctionRuntimeState ReportControllerSignals(
         JunctionRuntimeState state,
         SignalPlan actualSignals,
@@ -55,12 +115,25 @@ public sealed class JunctionStateMachine
             throw new ArgumentException("Controller signals must specify every configured direction exactly once.", nameof(actualSignals));
         }
 
+        var actualSnapshot = ActualSignalSnapshot.Known(actualSignals);
         if (state.Mode == JunctionMode.Degraded)
         {
-            return state;
+            var safeSignals = SignalPlan.AllRed(state.Configuration.Directions);
+            return Copy(
+                state,
+                mode: JunctionMode.Degraded,
+                phase: SignalPhase.AllRed,
+                activeGroupId: null,
+                desiredSignals: safeSignals,
+                actualSignals: actualSnapshot,
+                controllerStatus: SignalPlansMatch(safeSignals, actualSignals)
+                    ? ControllerStatus.Online
+                    : ControllerStatus.Degraded,
+                transitionDeadlineAt: null,
+                pendingGroupId: null,
+                updatedAt: reportedAt);
         }
 
-        var actualSnapshot = ActualSignalSnapshot.Known(actualSignals);
         if (!SignalPlansMatch(state.DesiredSignals, actualSignals))
         {
             return Copy(
@@ -104,6 +177,23 @@ public sealed class JunctionStateMachine
     public JunctionRuntimeState AdvanceTransition(JunctionRuntimeState state, DateTimeOffset now)
     {
         ArgumentNullException.ThrowIfNull(state);
+
+        if (state.Mode == JunctionMode.Manual &&
+            state.ManualOverrideExpiresAt is { } manualExpiry &&
+            now >= manualExpiry)
+        {
+            state = Copy(
+                state,
+                mode: JunctionMode.Automatic,
+                phase: state.CurrentPhase,
+                activeGroupId: state.ActiveMovementGroupId,
+                desiredSignals: state.DesiredSignals,
+                actualSignals: state.ActualSignals,
+                controllerStatus: state.ControllerStatus,
+                transitionDeadlineAt: state.TransitionDeadlineAt,
+                pendingGroupId: state.PendingMovementGroupId,
+                updatedAt: now);
+        }
 
         if (state.Mode == JunctionMode.Degraded ||
             state.TransitionDeadlineAt is not { } deadline ||
@@ -195,7 +285,10 @@ public sealed class JunctionStateMachine
                 controllerStatus: state.ControllerStatus,
                 transitionDeadlineAt: state.TransitionDeadlineAt,
                 pendingGroupId: null,
-                updatedAt: now);
+                updatedAt: now,
+                manualOverrideExpiresAt: requestedMode == JunctionMode.Manual
+                    ? now + ManualOverrideDuration
+                    : null);
         }
 
         if (state.CurrentPhase == SignalPhase.Green)
@@ -212,7 +305,10 @@ public sealed class JunctionStateMachine
                 controllerStatus: ControllerStatus.Pending,
                 transitionDeadlineAt: null,
                 pendingGroupId: targetGroup.Id,
-                updatedAt: now);
+                updatedAt: now,
+                manualOverrideExpiresAt: requestedMode == JunctionMode.Manual
+                    ? now + ManualOverrideDuration
+                    : null);
         }
 
         if (state.CurrentPhase == SignalPhase.Yellow)
@@ -227,7 +323,10 @@ public sealed class JunctionStateMachine
                 controllerStatus: state.ControllerStatus,
                 transitionDeadlineAt: state.TransitionDeadlineAt,
                 pendingGroupId: targetGroup.Id,
-                updatedAt: now);
+                updatedAt: now,
+                manualOverrideExpiresAt: requestedMode == JunctionMode.Manual
+                    ? now + ManualOverrideDuration
+                    : null);
         }
 
         var allRedPlan = SignalPlan.AllRed(state.Configuration.Directions);
@@ -245,7 +344,10 @@ public sealed class JunctionStateMachine
             transitionDeadlineAt: state.TransitionDeadlineAt ??
                 (allRedAlreadyConfirmed ? now + AllRedClearance : null),
             pendingGroupId: targetGroup.Id,
-            updatedAt: now);
+            updatedAt: now,
+            manualOverrideExpiresAt: requestedMode == JunctionMode.Manual
+                ? now + ManualOverrideDuration
+                : null);
     }
 
     private static JunctionRuntimeState ReturnToAutomatic(JunctionRuntimeState state, DateTimeOffset now)
@@ -285,7 +387,8 @@ public sealed class JunctionStateMachine
         ControllerStatus controllerStatus,
         DateTimeOffset? transitionDeadlineAt,
         string? pendingGroupId,
-        DateTimeOffset updatedAt) =>
+        DateTimeOffset updatedAt,
+        DateTimeOffset? manualOverrideExpiresAt = null) =>
         new(
             state.Configuration,
             mode,
@@ -296,5 +399,9 @@ public sealed class JunctionStateMachine
             controllerStatus,
             transitionDeadlineAt,
             updatedAt,
-            pendingGroupId);
+            pendingGroupId,
+            mode == JunctionMode.Manual
+                ? manualOverrideExpiresAt ?? state.ManualOverrideExpiresAt
+                : null,
+            state.PendingControllerCommandId);
 }

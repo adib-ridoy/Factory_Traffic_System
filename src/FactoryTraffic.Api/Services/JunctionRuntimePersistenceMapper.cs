@@ -64,7 +64,9 @@ internal static class JunctionRuntimePersistenceMapper
             Enum.Parse<ControllerStatus>(persistedState.ControllerStatus, ignoreCase: true),
             persistedState.TransitionDeadlineAt,
             persistedState.UpdatedAt,
-            persistedState.PendingMovementGroupId);
+            persistedState.PendingMovementGroupId,
+            persistedState.ManualOverrideExpiresAt,
+            persistedState.PendingControllerCommandId);
     }
 
     public static JunctionState CreateState(JunctionRuntimeState state) => new()
@@ -78,7 +80,9 @@ internal static class JunctionRuntimePersistenceMapper
         ActualSignalsJson = SerializeSignals(state.ActualSignals.Signals),
         ControllerStatus = state.ControllerStatus.ToString(),
         TransitionDeadlineAt = state.TransitionDeadlineAt,
-        UpdatedAt = state.UpdatedAt
+        UpdatedAt = state.UpdatedAt,
+        ManualOverrideExpiresAt = state.ManualOverrideExpiresAt,
+        PendingControllerCommandId = state.PendingControllerCommandId
     };
 
     public static void UpdateState(JunctionState persistedState, JunctionRuntimeState state)
@@ -92,6 +96,8 @@ internal static class JunctionRuntimePersistenceMapper
         persistedState.ControllerStatus = state.ControllerStatus.ToString();
         persistedState.TransitionDeadlineAt = state.TransitionDeadlineAt;
         persistedState.UpdatedAt = state.UpdatedAt;
+        persistedState.ManualOverrideExpiresAt = state.ManualOverrideExpiresAt;
+        persistedState.PendingControllerCommandId = state.PendingControllerCommandId;
     }
 
     public static ControllerState CreateControllerState(JunctionRuntimeState state) => new()
@@ -131,10 +137,10 @@ internal static class JunctionRuntimePersistenceMapper
             JsonSerializer.Serialize(details, JsonOptions),
             occurredAt);
 
-    private static string SerializeSignals(SignalPlan? signalPlan) =>
+    public static string SerializeSignals(SignalPlan? signalPlan) =>
         JsonSerializer.Serialize(signalPlan?.Signals, JsonOptions);
 
-    private static SignalPlan? DeserializeSignals(string signalsJson)
+    public static SignalPlan? DeserializeSignals(string signalsJson)
     {
         var signals = JsonSerializer.Deserialize<Dictionary<string, SignalColor>?>(
             signalsJson,

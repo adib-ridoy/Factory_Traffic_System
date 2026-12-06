@@ -240,6 +240,248 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
                 .SingleAsync());
     }
 
+    [Theory]
+    [InlineData("NACK", FactoryTraffic.Domain.Enums.ControllerStatus.Degraded)]
+    [InlineData("OFFLINE", FactoryTraffic.Domain.Enums.ControllerStatus.Offline)]
+    public async Task ControllerFailuresEnterFailSafeWithoutClaimingActualSignals(
+        string status,
+        FactoryTraffic.Domain.Enums.ControllerStatus expectedControllerStatus)
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+
+        using var commandResponse = await _client.PostAsJsonAsync(
+            $"/api/junctions/{_junctionId}/commands",
+            new { command = "MANUAL_GREEN_REQUEST", movementGroupId = "north-south" });
+        Assert.Equal(HttpStatusCode.OK, commandResponse.StatusCode);
+
+        using var ackResponse = await _client.PostAsJsonAsync(
+            "/api/controller/ack",
+            new { junctionId = _junctionId, status });
+        Assert.Equal(HttpStatusCode.OK, ackResponse.StatusCode);
+
+        using var stateResponse = await _client.GetAsync($"/api/junctions/{_junctionId}");
+        var state = await stateResponse.Content.ReadFromJsonAsync<JunctionRuntimeResponse>(ApiJsonOptions);
+        Assert.NotNull(state);
+        Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Degraded, state.Mode);
+        Assert.Equal(expectedControllerStatus, state.ControllerStatus);
+        Assert.Null(state.ActualSignals);
+        Assert.All(state.DesiredSignals.Values, color =>
+            Assert.Equal(FactoryTraffic.Domain.Enums.SignalColor.Red, color));
+    }
+
+    [Fact]
+    public async Task DivergentAcknowledgementRecordsObservedSignalsAndDegrades()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+
+        using var commandResponse = await _client.PostAsJsonAsync(
+            $"/api/junctions/{_junctionId}/commands",
+            new { command = "MANUAL_GREEN_REQUEST", movementGroupId = "north-south" });
+        Assert.Equal(HttpStatusCode.OK, commandResponse.StatusCode);
+        using var ackResponse = await _client.PostAsJsonAsync(
+            "/api/controller/ack",
+            new
+            {
+                junctionId = _junctionId,
+                status = "ACK",
+                actualSignals = new Dictionary<string, string>
+                {
+                    ["north"] = "Green",
+                    ["south"] = "Red",
+                    ["east"] = "Red",
+                    ["west"] = "Red"
+                }
+            });
+        Assert.Equal(HttpStatusCode.OK, ackResponse.StatusCode);
+
+        using var stateResponse = await _client.GetAsync($"/api/junctions/{_junctionId}");
+        var state = await stateResponse.Content.ReadFromJsonAsync<JunctionRuntimeResponse>(ApiJsonOptions);
+        Assert.NotNull(state);
+        Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Degraded, state.Mode);
+        Assert.Equal(FactoryTraffic.Domain.Enums.SignalColor.Green, state.ActualSignals!["north"]);
+        Assert.All(state.DesiredSignals.Values, color =>
+            Assert.Equal(FactoryTraffic.Domain.Enums.SignalColor.Red, color));
+        Assert.NotNull(state.PendingControllerCommandId);
+    }
+
+    [Fact]
+    public async Task DelayedAcknowledgementIsAppliedByBackgroundWorker()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+        using var commandResponse = await _client.PostAsJsonAsync(
+            $"/api/junctions/{_junctionId}/commands",
+            new { command = "MANUAL_GREEN_REQUEST", movementGroupId = "north-south" });
+        Assert.Equal(HttpStatusCode.OK, commandResponse.StatusCode);
+
+        using var ackResponse = await _client.PostAsJsonAsync(
+            "/api/controller/ack",
+            new { junctionId = _junctionId, status = "DELAYED_ACK" });
+        Assert.Equal(HttpStatusCode.Accepted, ackResponse.StatusCode);
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(8);
+        JunctionRuntimeResponse? state = null;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            using var stateResponse = await _client.GetAsync($"/api/junctions/{_junctionId}");
+            state = await stateResponse.Content.ReadFromJsonAsync<JunctionRuntimeResponse>(ApiJsonOptions);
+            if (state?.ControllerStatus == FactoryTraffic.Domain.Enums.ControllerStatus.Online)
+            {
+                break;
+            }
+
+            await Task.Delay(50);
+        }
+
+        Assert.NotNull(state);
+        Assert.Equal(FactoryTraffic.Domain.Enums.ControllerStatus.Online, state.ControllerStatus);
+        Assert.NotNull(state.ActualSignals);
+    }
+
+    [Fact]
+    public async Task ControllerCommandTimeoutEntersDegradedFailSafe()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+        using var commandResponse = await _client.PostAsJsonAsync(
+            $"/api/junctions/{_junctionId}/commands",
+            new { command = "MANUAL_GREEN_REQUEST", movementGroupId = "north-south" });
+        Assert.Equal(HttpStatusCode.OK, commandResponse.StatusCode);
+
+        var runtimeStore = _factory.Services.GetRequiredService<IJunctionRuntimeStore>();
+        var expired = await runtimeStore.ExpirePendingControllerCommandsAsync(
+            DateTimeOffset.UtcNow.AddSeconds(6),
+            CancellationToken.None);
+
+        Assert.Equal(1, expired);
+        var state = runtimeStore.Find(_junctionId!);
+        Assert.NotNull(state);
+        Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Degraded, state.Mode);
+        Assert.Equal(FactoryTraffic.Domain.Enums.ControllerStatus.Degraded, state.ControllerStatus);
+        Assert.False(state.ActualSignals.IsKnown);
+        Assert.Null(state.ManualOverrideExpiresAt);
+    }
+
+    [Fact]
+    public async Task LateControllerAcknowledgementIsRejectedAndCommandTimesOut()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+        using var commandResponse = await _client.PostAsJsonAsync(
+            $"/api/junctions/{_junctionId}/commands",
+            new { command = "MANUAL_GREEN_REQUEST", movementGroupId = "north-south" });
+        Assert.Equal(HttpStatusCode.OK, commandResponse.StatusCode);
+
+        var runtimeStore = _factory.Services.GetRequiredService<IJunctionRuntimeStore>();
+        var commandId = await runtimeStore.GetPendingControllerCommandIdAsync(
+            _junctionId!,
+            CancellationToken.None);
+        Assert.NotNull(commandId);
+        var lateResponseAt = DateTimeOffset.UtcNow.AddMinutes(1);
+        var accepted = await runtimeStore.ReportControllerResponseAsync(
+            _junctionId!,
+            commandId.Value,
+            FactoryTraffic.Domain.Enums.ControllerResponseType.Acknowledged,
+            SignalPlan.AllRed(runtimeStore.Find(_junctionId!)!.Configuration.Directions),
+            lateResponseAt,
+            CancellationToken.None);
+
+        Assert.False(accepted);
+        Assert.False(runtimeStore.Find(_junctionId!)!.ActualSignals.IsKnown);
+        Assert.Equal(
+            1,
+            await runtimeStore.ExpirePendingControllerCommandsAsync(
+                lateResponseAt,
+                CancellationToken.None));
+
+        var state = runtimeStore.Find(_junctionId!);
+        Assert.NotNull(state);
+        Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Degraded, state.Mode);
+        Assert.Equal(FactoryTraffic.Domain.Enums.ControllerStatus.Degraded, state.ControllerStatus);
+        Assert.False(state.ActualSignals.IsKnown);
+    }
+
+    [Fact]
+    public async Task EmergencyDemandOverridesManualModeAndReturnsToAutomaticWhenCleared()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+
+        using var commandResponse = await _client.PostAsJsonAsync(
+            $"/api/junctions/{_junctionId}/commands",
+            new { command = "MANUAL_GREEN_REQUEST", movementGroupId = "north-south" });
+        Assert.Equal(HttpStatusCode.OK, commandResponse.StatusCode);
+        var manualState = await commandResponse.Content.ReadFromJsonAsync<JunctionRuntimeResponse>(ApiJsonOptions);
+        Assert.NotNull(manualState);
+        Assert.InRange(
+            (manualState.ManualOverrideExpiresAt!.Value - DateTimeOffset.UtcNow).TotalSeconds,
+            295,
+            300);
+
+        var runtimeStore = _factory.Services.GetRequiredService<IJunctionRuntimeStore>();
+        await runtimeStore.ReconcileEmergencyAsync(
+            _junctionId!,
+            DateTimeOffset.UtcNow.AddSeconds(1),
+            CancellationToken.None);
+        var noEmergencyState = runtimeStore.Find(_junctionId!);
+        Assert.NotNull(noEmergencyState);
+        Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Manual, noEmergencyState.Mode);
+
+        using var emergencyArrival = await _client.PostAsJsonAsync(
+            "/api/telemetry/events",
+            CreateEventPayload(
+                "emergency-arrival",
+                1,
+                vehicleType: "EMERGENCY",
+                direction: "east",
+                vehicleId: "emergency-vehicle"));
+        Assert.Equal(HttpStatusCode.OK, emergencyArrival.StatusCode);
+        var emergencyState = runtimeStore.Find(_junctionId!);
+        Assert.NotNull(emergencyState);
+        Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Emergency, emergencyState.Mode);
+        Assert.Null(emergencyState.ManualOverrideExpiresAt);
+        Assert.Equal("east-west", emergencyState.PendingMovementGroupId);
+
+        using var emergencyClearance = await _client.PostAsJsonAsync(
+            "/api/telemetry/events",
+            CreateEventPayload(
+                "emergency-clearance",
+                2,
+                eventType: "VEHICLE_CLEARED",
+                vehicleType: "EMERGENCY",
+                direction: "east",
+                vehicleId: "emergency-vehicle"));
+        Assert.Equal(HttpStatusCode.OK, emergencyClearance.StatusCode);
+        Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Automatic, runtimeStore.Find(_junctionId!)!.Mode);
+    }
+
+    [Fact]
+    public async Task ManualOverrideExpiresToAutomaticMode()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+
+        using var commandResponse = await _client.PostAsJsonAsync(
+            $"/api/junctions/{_junctionId}/commands",
+            new { command = "MANUAL_GREEN_REQUEST", movementGroupId = "north-south" });
+        Assert.Equal(HttpStatusCode.OK, commandResponse.StatusCode);
+        var manualState = await commandResponse.Content.ReadFromJsonAsync<JunctionRuntimeResponse>(ApiJsonOptions);
+        Assert.NotNull(manualState);
+        Assert.NotNull(manualState.ManualOverrideExpiresAt);
+
+        var runtimeStore = _factory.Services.GetRequiredService<IJunctionRuntimeStore>();
+        await runtimeStore.AdvanceDueTransitionsAsync(
+            manualState.ManualOverrideExpiresAt.Value.AddSeconds(1),
+            CancellationToken.None);
+
+        var expiredState = runtimeStore.Find(_junctionId!);
+        Assert.NotNull(expiredState);
+        Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Automatic, expiredState.Mode);
+        Assert.Null(expiredState.ManualOverrideExpiresAt);
+    }
+
     [Fact]
     public async Task RestartRestoresConfigurationRuntimeStateAndTransitionDeadline()
     {

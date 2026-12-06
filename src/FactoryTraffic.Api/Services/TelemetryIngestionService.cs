@@ -256,6 +256,14 @@ public sealed class TelemetryIngestionService(
 
         var queueCount = await GetQueueCountAsync(canonicalEvent, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        if (canonicalEvent.VehicleType == VehicleType.Emergency)
+        {
+            await runtimeStore.ReconcileEmergencyAsync(
+                canonicalEvent.JunctionId,
+                receivedAt,
+                cancellationToken);
+        }
+
         return new TelemetryIngestionResult(TelemetryIngestionStatus.Accepted, queueCount, receivedAt);
 
         TelemetryIngestionResult Result(TelemetryIngestionStatus status) =>

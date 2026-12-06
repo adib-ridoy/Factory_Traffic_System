@@ -15,7 +15,9 @@ public sealed class JunctionRuntimeState
         ControllerStatus controllerStatus = ControllerStatus.Unknown,
         DateTimeOffset? transitionDeadlineAt = null,
         DateTimeOffset? updatedAt = null,
-        string? pendingMovementGroupId = null)
+        string? pendingMovementGroupId = null,
+        DateTimeOffset? manualOverrideExpiresAt = null,
+        Guid? pendingControllerCommandId = null)
     {
         Configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
         if (!Enum.IsDefined(mode))
@@ -101,6 +103,13 @@ public sealed class JunctionRuntimeState
         TransitionDeadlineAt = transitionDeadlineAt;
         UpdatedAt = updatedAt ?? DateTimeOffset.UtcNow;
         PendingMovementGroupId = pendingMovementGroupId;
+        if (manualOverrideExpiresAt is not null && mode != JunctionMode.Manual)
+        {
+            throw new ArgumentException("Only a manual junction mode can have a manual override expiry.", nameof(manualOverrideExpiresAt));
+        }
+
+        ManualOverrideExpiresAt = manualOverrideExpiresAt;
+        PendingControllerCommandId = pendingControllerCommandId;
     }
 
     public JunctionConfiguration Configuration { get; }
@@ -114,6 +123,23 @@ public sealed class JunctionRuntimeState
     public DateTimeOffset? TransitionDeadlineAt { get; }
     public DateTimeOffset UpdatedAt { get; }
     public string? PendingMovementGroupId { get; }
+    public DateTimeOffset? ManualOverrideExpiresAt { get; }
+    public Guid? PendingControllerCommandId { get; }
+
+    public JunctionRuntimeState WithPendingControllerCommandId(Guid? commandId) =>
+        new(
+            Configuration,
+            Mode,
+            CurrentPhase,
+            ActiveMovementGroupId,
+            DesiredSignals,
+            ActualSignals,
+            ControllerStatus,
+            TransitionDeadlineAt,
+            UpdatedAt,
+            PendingMovementGroupId,
+            ManualOverrideExpiresAt,
+            commandId);
 
     private static bool SignalPlansMatch(SignalPlan left, SignalPlan right) =>
         left.Signals.Count == right.Signals.Count &&

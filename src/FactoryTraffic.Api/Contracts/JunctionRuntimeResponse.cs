@@ -12,4 +12,6 @@ public sealed record JunctionRuntimeResponse(
     IReadOnlyDictionary<string, SignalColor> DesiredSignals,
     IReadOnlyDictionary<string, SignalColor>? ActualSignals,
     ControllerStatus ControllerStatus,
-    DateTimeOffset? TransitionDeadlineAt);
+    DateTimeOffset? TransitionDeadlineAt,
+    DateTimeOffset? ManualOverrideExpiresAt,
+    Guid? PendingControllerCommandId);

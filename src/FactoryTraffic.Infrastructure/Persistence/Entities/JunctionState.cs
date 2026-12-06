@@ -12,6 +12,8 @@ public sealed class JunctionState
     public string ControllerStatus { get; set; } = "UNKNOWN";
     public DateTimeOffset? TransitionDeadlineAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
+    public DateTimeOffset? ManualOverrideExpiresAt { get; set; }
+    public Guid? PendingControllerCommandId { get; set; }
 
     public Junction Junction { get; set; } = null!;
 }
