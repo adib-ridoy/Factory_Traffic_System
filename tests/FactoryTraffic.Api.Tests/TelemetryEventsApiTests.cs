@@ -171,6 +171,76 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ConcurrentEventsAndCommandsAreSerializedAcrossApiHosts()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+
+        await using var secondFactory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Development");
+            builder.ConfigureAppConfiguration((_, configuration) =>
+                configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:FactoryTraffic"] = _connectionString
+                }));
+        });
+        using var secondClient = secondFactory.CreateClient();
+
+        const int operationCount = 24;
+        var operations = new List<Task<HttpResponseMessage>>(operationCount * 2);
+        for (var index = 0; index < operationCount; index++)
+        {
+            var eventClient = index % 2 == 0 ? _client : secondClient;
+            var commandClient = index % 2 == 0 ? secondClient : _client;
+            operations.Add(eventClient.PostAsJsonAsync(
+                "/api/telemetry/events",
+                CreateEventPayload(
+                    $"concurrent-arrival-{index}",
+                    1,
+                    vehicleId: $"concurrent-vehicle-{index}")));
+            operations.Add(commandClient.PostAsJsonAsync(
+                $"/api/junctions/{_junctionId}/commands",
+                new { command = "MANUAL_GREEN_REQUEST", movementGroupId = "north-south" }));
+        }
+
+        var responses = await Task.WhenAll(operations);
+        try
+        {
+            Assert.All(responses, response => Assert.Equal(HttpStatusCode.OK, response.StatusCode));
+        }
+        finally
+        {
+            foreach (var response in responses)
+            {
+                response.Dispose();
+            }
+        }
+
+        Assert.Equal(operationCount, await ReadQueueCountAsync());
+
+        using var scope = _factory.Services.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<FactoryTrafficDbContext>();
+        Assert.Equal(
+            operationCount,
+            await dbContext.TelemetryEvents.CountAsync(item => item.JunctionId == _junctionId));
+        Assert.Equal(
+            operationCount,
+            await dbContext.AuditEntries.CountAsync(entry =>
+                entry.JunctionId == _junctionId && entry.EventType == "VEHICLE_ARRIVED"));
+        Assert.Equal(
+            operationCount,
+            await dbContext.AuditEntries.CountAsync(entry =>
+                entry.JunctionId == _junctionId && entry.EventType == "COMMAND"));
+        Assert.Equal(
+            "Manual",
+            await dbContext.JunctionStates
+                .Where(state => state.JunctionId == _junctionId)
+                .Select(state => state.Mode)
+                .SingleAsync());
+    }
+
+    [Fact]
     public async Task RestartRestoresConfigurationRuntimeStateAndTransitionDeadline()
     {
         await StartApiAsync();

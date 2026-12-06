@@ -54,13 +54,16 @@ public sealed class TelemetryIngestionService(
             IsolationLevel.ReadCommitted,
             cancellationToken);
 
-        await dbContext.Database.ExecuteSqlInterpolatedAsync(
-            $"""
-            INSERT INTO "Junctions" ("Id", "Name", "IsEnabled", "CreatedAt")
-            VALUES ({junctionState.JunctionId}, {junctionState.Configuration.Name}, TRUE, {receivedAt})
-            ON CONFLICT ("Id") DO NOTHING
-            """,
-            cancellationToken);
+        var persistedState = await dbContext.JunctionStates
+            .FromSqlInterpolated(
+                $"""
+                SELECT * FROM "JunctionStates"
+                WHERE "JunctionId" = {canonicalEvent.JunctionId}
+                FOR UPDATE
+                """)
+            .SingleOrDefaultAsync(cancellationToken)
+            ?? throw new InvalidOperationException(
+                $"Junction '{canonicalEvent.JunctionId}' has no persisted runtime state.");
 
         var existingEvent = await dbContext.TelemetryEvents
             .AsNoTracking()
@@ -78,7 +81,7 @@ public sealed class TelemetryIngestionService(
                     canonicalEvent.JunctionId,
                     "ERROR",
                     canonicalEvent.Direction,
-                    junctionState.Mode.ToString().ToUpperInvariant(),
+                    persistedState.Mode.ToUpperInvariant(),
                     new { code = "EVENT_ID_REUSED", canonicalEvent.EventId },
                     receivedAt));
                 await dbContext.SaveChangesAsync(cancellationToken);
@@ -123,7 +126,7 @@ public sealed class TelemetryIngestionService(
                     canonicalEvent.JunctionId,
                     "ERROR",
                     canonicalEvent.Direction,
-                    junctionState.Mode.ToString().ToUpperInvariant(),
+                    persistedState.Mode.ToUpperInvariant(),
                     new { code = "EVENT_ID_REUSED", canonicalEvent.EventId },
                     receivedAt));
                 await dbContext.SaveChangesAsync(cancellationToken);
@@ -140,7 +143,7 @@ public sealed class TelemetryIngestionService(
                 canonicalEvent.JunctionId,
                 "ERROR",
                 canonicalEvent.Direction,
-                junctionState.Mode.ToString().ToUpperInvariant(),
+                persistedState.Mode.ToUpperInvariant(),
                 new
                 {
                     code = "STALE_SEQUENCE",
@@ -174,7 +177,7 @@ public sealed class TelemetryIngestionService(
                 ? "VEHICLE_ARRIVED"
                 : "VEHICLE_CLEARED",
             canonicalEvent.Direction,
-            junctionState.Mode.ToString().ToUpperInvariant(),
+            persistedState.Mode.ToUpperInvariant(),
             new
             {
                 canonicalEvent.EventId,
