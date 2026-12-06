@@ -16,7 +16,7 @@ public sealed class JunctionCommandsController(IJunctionRuntimeStore runtimeStor
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
-    public ActionResult<JunctionRuntimeResponse> Execute(
+    public async Task<ActionResult<JunctionRuntimeResponse>> Execute(
         string junctionId,
         JunctionCommandRequest request,
         CancellationToken cancellationToken)
@@ -26,6 +26,12 @@ public sealed class JunctionCommandsController(IJunctionRuntimeStore runtimeStor
         {
             if (string.IsNullOrWhiteSpace(request.MovementGroupId))
             {
+                await runtimeStore.RecordErrorAsync(
+                    junctionId,
+                    "INVALID_COMMAND",
+                    "MANUAL_GREEN_REQUEST requires a configured movementGroupId.",
+                    DateTimeOffset.UtcNow,
+                    cancellationToken);
                 return Problem(
                     statusCode: StatusCodes.Status400BadRequest,
                     title: "Movement group is required",
@@ -38,6 +44,12 @@ public sealed class JunctionCommandsController(IJunctionRuntimeStore runtimeStor
         {
             if (request.MovementGroupId is not null)
             {
+                await runtimeStore.RecordErrorAsync(
+                    junctionId,
+                    "INVALID_COMMAND",
+                    "RETURN_TO_AUTOMATIC does not accept a movementGroupId.",
+                    DateTimeOffset.UtcNow,
+                    cancellationToken);
                 return Problem(
                     statusCode: StatusCodes.Status400BadRequest,
                     title: "Unexpected movement group",
@@ -48,6 +60,12 @@ public sealed class JunctionCommandsController(IJunctionRuntimeStore runtimeStor
         }
         else
         {
+            await runtimeStore.RecordErrorAsync(
+                junctionId,
+                "UNSUPPORTED_COMMAND",
+                "Supported commands are MANUAL_GREEN_REQUEST and RETURN_TO_AUTOMATIC.",
+                DateTimeOffset.UtcNow,
+                cancellationToken);
             return Problem(
                 statusCode: StatusCodes.Status400BadRequest,
                 title: "Unsupported command",
@@ -56,7 +74,11 @@ public sealed class JunctionCommandsController(IJunctionRuntimeStore runtimeStor
 
         try
         {
-            var state = runtimeStore.ApplyCommand(junctionId, command, DateTimeOffset.UtcNow);
+            var state = await runtimeStore.ApplyCommandAsync(
+                junctionId,
+                command,
+                DateTimeOffset.UtcNow,
+                cancellationToken);
             return Ok(ToResponse(state));
         }
         catch (KeyNotFoundException)

@@ -6,12 +6,27 @@ namespace FactoryTraffic.Api.Services;
 
 public interface IJunctionRuntimeStore
 {
-    bool TryRegister(JunctionConfiguration configuration);
+    Task InitializeAsync(CancellationToken cancellationToken);
+    Task<bool> TryRegisterAsync(
+        JunctionConfiguration configuration,
+        DateTimeOffset now,
+        CancellationToken cancellationToken);
     JunctionRuntimeState? Find(string junctionId);
-    JunctionRuntimeState ApplyCommand(string junctionId, JunctionCommand command, DateTimeOffset now);
-    JunctionRuntimeState ReportControllerSignals(
+    Task<JunctionRuntimeState> ApplyCommandAsync(
+        string junctionId,
+        JunctionCommand command,
+        DateTimeOffset now,
+        CancellationToken cancellationToken);
+    Task RecordErrorAsync(
+        string junctionId,
+        string errorCode,
+        string details,
+        DateTimeOffset occurredAt,
+        CancellationToken cancellationToken);
+    Task<JunctionRuntimeState> ReportControllerSignalsAsync(
         string junctionId,
         SignalPlan actualSignals,
-        DateTimeOffset reportedAt);
-    int AdvanceDueTransitions(DateTimeOffset now);
+        DateTimeOffset reportedAt,
+        CancellationToken cancellationToken);
+    Task<int> AdvanceDueTransitionsAsync(DateTimeOffset now, CancellationToken cancellationToken);
 }

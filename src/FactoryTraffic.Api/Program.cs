@@ -17,13 +17,14 @@ builder.Services.AddOpenApi();
 var connectionString = builder.Configuration.GetConnectionString("FactoryTraffic")
     ?? throw new InvalidOperationException("The FactoryTraffic database connection string is not configured.");
 
-builder.Services.AddDbContext<FactoryTrafficDbContext>(options =>
+builder.Services.AddDbContextFactory<FactoryTrafficDbContext>(options =>
     options.UseNpgsql(connectionString));
 builder.Services.AddSingleton<JunctionStateMachine>();
 builder.Services.AddSingleton<JunctionRuntimeStore>();
 builder.Services.AddSingleton<IJunctionRuntimeStore>(services =>
     services.GetRequiredService<JunctionRuntimeStore>());
 builder.Services.AddScoped<ITelemetryIngestionService, TelemetryIngestionService>();
+builder.Services.AddScoped<IAuditHistoryService, AuditHistoryService>();
 builder.Services.AddHostedService<JunctionTransitionWorker>();
 
 var app = builder.Build();

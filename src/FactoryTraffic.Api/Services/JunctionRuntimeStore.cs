@@ -1,19 +1,170 @@
 using System.Collections.Concurrent;
 using FactoryTraffic.Domain.Commands;
 using FactoryTraffic.Domain.Configuration;
+using FactoryTraffic.Domain.Enums;
 using FactoryTraffic.Domain.State;
+using FactoryTraffic.Infrastructure.Persistence;
+using FactoryTraffic.Infrastructure.Persistence.Entities;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace FactoryTraffic.Api.Services;
 
-public sealed class JunctionRuntimeStore(JunctionStateMachine stateMachine) : IJunctionRuntimeStore
+public sealed class JunctionRuntimeStore(
+    IDbContextFactory<FactoryTrafficDbContext> contextFactory,
+    JunctionStateMachine stateMachine,
+    ILogger<JunctionRuntimeStore> logger) : IJunctionRuntimeStore
 {
     private readonly ConcurrentDictionary<string, JunctionRuntimeState> _states =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _junctionLocks =
+        new(StringComparer.OrdinalIgnoreCase);
 
-    public bool TryRegister(JunctionConfiguration configuration)
+    public async Task InitializeAsync(CancellationToken cancellationToken)
+    {
+        await using var dbContext = await contextFactory.CreateDbContextAsync(cancellationToken);
+        var junctions = await dbContext.Junctions
+            .Include(junction => junction.State)
+            .Include(junction => junction.Controller)
+            .ToListAsync(cancellationToken);
+
+        foreach (var junction in junctions)
+        {
+            if (string.IsNullOrWhiteSpace(junction.ConfigurationJson))
+            {
+                logger.LogWarning(
+                    "Junction {JunctionId} has no persisted configuration and was not restored.",
+                    junction.Id);
+                continue;
+            }
+
+            var configuration = JunctionRuntimePersistenceMapper.DeserializeConfiguration(
+                junction.ConfigurationJson);
+            var state = junction.State is null
+                ? new JunctionRuntimeState(configuration)
+                : JunctionRuntimePersistenceMapper.ToRuntimeState(configuration, junction.State);
+            if (junction.State is null)
+            {
+                dbContext.JunctionStates.Add(JunctionRuntimePersistenceMapper.CreateState(state));
+                dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+                    junction.Id,
+                    "STATE_RECOVERED",
+                    null,
+                    ToAuditMode(state.Mode),
+                    new { reason = "Missing runtime state; initialized to fail-safe all-red." },
+                    DateTimeOffset.UtcNow));
+            }
+
+            if (junction.Controller is null)
+            {
+                dbContext.ControllerStates.Add(JunctionRuntimePersistenceMapper.CreateControllerState(state));
+            }
+            else if (junction.State is null)
+            {
+                JunctionRuntimePersistenceMapper.UpdateControllerState(
+                    junction.Controller,
+                    state,
+                    acknowledgedAt: null);
+            }
+
+            _states[junction.Id] = state;
+        }
+
+        await dbContext.SaveChangesAsync(cancellationToken);
+    }
+
+    public async Task<bool> TryRegisterAsync(
+        JunctionConfiguration configuration,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(configuration);
-        return _states.TryAdd(configuration.Id, new JunctionRuntimeState(configuration));
+        var junctionLock = GetJunctionLock(configuration.Id);
+        await junctionLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (_states.ContainsKey(configuration.Id))
+            {
+                return false;
+            }
+
+            await using var dbContext = await contextFactory.CreateDbContextAsync(cancellationToken);
+            await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+            var junction = await dbContext.Junctions
+                .SingleOrDefaultAsync(entity => entity.Id == configuration.Id, cancellationToken);
+            if (junction?.ConfigurationJson is not null)
+            {
+                await transaction.CommitAsync(cancellationToken);
+                return false;
+            }
+
+            if (junction is null)
+            {
+                junction = new Junction
+                {
+                    Id = configuration.Id,
+                    Name = configuration.Name,
+                    ConfigurationJson = JunctionRuntimePersistenceMapper.SerializeConfiguration(configuration),
+                    IsEnabled = true
+                };
+                dbContext.Junctions.Add(junction);
+            }
+            else
+            {
+                junction.Name = configuration.Name;
+                junction.ConfigurationJson = JunctionRuntimePersistenceMapper.SerializeConfiguration(configuration);
+                junction.IsEnabled = true;
+            }
+
+            var state = new JunctionRuntimeState(configuration, updatedAt: now);
+            var persistedState = await dbContext.JunctionStates
+                .SingleOrDefaultAsync(entity => entity.JunctionId == configuration.Id, cancellationToken);
+            if (persistedState is null)
+            {
+                dbContext.JunctionStates.Add(JunctionRuntimePersistenceMapper.CreateState(state));
+            }
+            else
+            {
+                JunctionRuntimePersistenceMapper.UpdateState(persistedState, state);
+            }
+
+            var controllerState = await dbContext.ControllerStates
+                .SingleOrDefaultAsync(entity => entity.JunctionId == configuration.Id, cancellationToken);
+            if (controllerState is null)
+            {
+                dbContext.ControllerStates.Add(JunctionRuntimePersistenceMapper.CreateControllerState(state));
+            }
+            else
+            {
+                JunctionRuntimePersistenceMapper.UpdateControllerState(controllerState, state, null);
+            }
+
+            dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+                configuration.Id,
+                "JUNCTION_REGISTERED",
+                null,
+                ToAuditMode(state.Mode),
+                new { configuration.Name, configuration.Directions, MovementGroups = configuration.MovementGroups },
+                now));
+
+            try
+            {
+                await dbContext.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateException exception) when (IsUniqueViolation(exception))
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+            _states[configuration.Id] = state;
+            return true;
+        }
+        finally
+        {
+            junctionLock.Release();
+        }
     }
 
     public JunctionRuntimeState? Find(string junctionId)
@@ -22,60 +173,373 @@ public sealed class JunctionRuntimeStore(JunctionStateMachine stateMachine) : IJ
         return _states.GetValueOrDefault(junctionId);
     }
 
-    public JunctionRuntimeState ApplyCommand(string junctionId, JunctionCommand command, DateTimeOffset now)
+    public async Task<JunctionRuntimeState> ApplyCommandAsync(
+        string junctionId,
+        JunctionCommand command,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(junctionId);
         ArgumentNullException.ThrowIfNull(command);
+        var knownState = Find(junctionId)
+            ?? throw new KeyNotFoundException($"Junction '{junctionId}' is not registered.");
+        junctionId = knownState.JunctionId;
 
-        while (_states.TryGetValue(junctionId, out var current))
+        var junctionLock = GetJunctionLock(junctionId);
+        await junctionLock.WaitAsync(cancellationToken);
+        try
         {
-            var updated = stateMachine.ApplyCommand(current, command, now);
-            if (ReferenceEquals(updated, current) || _states.TryUpdate(junctionId, updated, current))
-            {
-                return updated;
-            }
-        }
+            await using var dbContext = await contextFactory.CreateDbContextAsync(cancellationToken);
+            await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+            var (configuration, persistedState) = await LoadForUpdateAsync(
+                dbContext,
+                junctionId,
+                cancellationToken);
+            var current = JunctionRuntimePersistenceMapper.ToRuntimeState(configuration, persistedState);
 
-        throw new KeyNotFoundException($"Junction '{junctionId}' is not registered.");
+            JunctionRuntimeState updated;
+            try
+            {
+                updated = stateMachine.ApplyCommand(current, command, now);
+            }
+            catch (Exception exception) when (
+                exception is ArgumentException or InvalidOperationException)
+            {
+                dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+                    current.JunctionId,
+                    "ERROR",
+                    null,
+                    ToAuditMode(current.Mode),
+                    new { code = "COMMAND_REJECTED", exception.Message },
+                    now));
+                await dbContext.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                throw;
+            }
+
+            JunctionRuntimePersistenceMapper.UpdateState(persistedState, updated);
+            var persistedController = await dbContext.ControllerStates
+                .SingleOrDefaultAsync(entity => entity.JunctionId == junctionId, cancellationToken);
+            if (persistedController is null)
+            {
+                dbContext.ControllerStates.Add(JunctionRuntimePersistenceMapper.CreateControllerState(updated));
+            }
+            else
+            {
+                JunctionRuntimePersistenceMapper.UpdateControllerState(persistedController, updated, null);
+            }
+
+            dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+                current.JunctionId,
+                "COMMAND",
+                null,
+                ToAuditMode(updated.Mode),
+                new { command = command.Type.ToString(), command.MovementGroupId },
+                now));
+            AddTransitionAudit(dbContext, current, updated, now);
+
+            await dbContext.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            _states[junctionId] = updated;
+            return updated;
+        }
+        finally
+        {
+            junctionLock.Release();
+        }
     }
 
-    public JunctionRuntimeState ReportControllerSignals(
+    public async Task RecordErrorAsync(
+        string junctionId,
+        string errorCode,
+        string details,
+        DateTimeOffset occurredAt,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(junctionId) ||
+            !_states.TryGetValue(junctionId, out var state))
+        {
+            return;
+        }
+
+        var junctionLock = GetJunctionLock(junctionId);
+        await junctionLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var dbContext = await contextFactory.CreateDbContextAsync(cancellationToken);
+            dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+                state.JunctionId,
+                "ERROR",
+                null,
+                ToAuditMode(state.Mode),
+                new { code = errorCode, details },
+                occurredAt));
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+        finally
+        {
+            junctionLock.Release();
+        }
+    }
+
+    public async Task<JunctionRuntimeState> ReportControllerSignalsAsync(
         string junctionId,
         SignalPlan actualSignals,
-        DateTimeOffset reportedAt)
+        DateTimeOffset reportedAt,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(junctionId);
         ArgumentNullException.ThrowIfNull(actualSignals);
+        var knownState = Find(junctionId)
+            ?? throw new KeyNotFoundException($"Junction '{junctionId}' is not registered.");
+        junctionId = knownState.JunctionId;
 
-        while (_states.TryGetValue(junctionId, out var current))
+        var junctionLock = GetJunctionLock(junctionId);
+        await junctionLock.WaitAsync(cancellationToken);
+        try
         {
-            var updated = stateMachine.ReportControllerSignals(current, actualSignals, reportedAt);
-            if (ReferenceEquals(updated, current) || _states.TryUpdate(junctionId, updated, current))
-            {
-                return updated;
-            }
-        }
+            await using var dbContext = await contextFactory.CreateDbContextAsync(cancellationToken);
+            await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+            var (configuration, persistedState) = await LoadForUpdateAsync(
+                dbContext,
+                junctionId,
+                cancellationToken);
+            var current = JunctionRuntimePersistenceMapper.ToRuntimeState(configuration, persistedState);
 
-        throw new KeyNotFoundException($"Junction '{junctionId}' is not registered.");
+            JunctionRuntimeState updated;
+            try
+            {
+                updated = stateMachine.ReportControllerSignals(current, actualSignals, reportedAt);
+            }
+            catch (ArgumentException exception)
+            {
+                dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+                    current.JunctionId,
+                    "ERROR",
+                    null,
+                    ToAuditMode(current.Mode),
+                    new { code = "INVALID_CONTROLLER_RESPONSE", exception.Message },
+                    reportedAt));
+                await dbContext.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                throw;
+            }
+
+            JunctionRuntimePersistenceMapper.UpdateState(persistedState, updated);
+            var controllerState = await dbContext.ControllerStates
+                .SingleOrDefaultAsync(entity => entity.JunctionId == junctionId, cancellationToken);
+            if (controllerState is null)
+            {
+                controllerState = JunctionRuntimePersistenceMapper.CreateControllerState(updated);
+                dbContext.ControllerStates.Add(controllerState);
+            }
+            else
+            {
+                JunctionRuntimePersistenceMapper.UpdateControllerState(
+                    controllerState,
+                    updated,
+                    reportedAt);
+            }
+
+            dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+                current.JunctionId,
+                "CONTROLLER_RESPONSE",
+                null,
+                ToAuditMode(updated.Mode),
+                new
+                {
+                    signals = actualSignals.Signals,
+                    status = updated.ControllerStatus.ToString()
+                },
+                reportedAt));
+            AddTransitionAudit(dbContext, current, updated, reportedAt);
+
+            await dbContext.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            _states[junctionId] = updated;
+            return updated;
+        }
+        finally
+        {
+            junctionLock.Release();
+        }
     }
 
-    public int AdvanceDueTransitions(DateTimeOffset now)
+    public async Task<int> AdvanceDueTransitionsAsync(
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
     {
-        var advancedCount = 0;
-        foreach (var (junctionId, observed) in _states)
-        {
-            if (observed.TransitionDeadlineAt is not { } deadline || now < deadline)
-            {
-                continue;
-            }
+        await using var dbContext = await contextFactory.CreateDbContextAsync(cancellationToken);
+        var dueJunctionIds = await dbContext.JunctionStates
+            .AsNoTracking()
+            .Where(state =>
+                state.TransitionDeadlineAt <= now &&
+                dbContext.Junctions.Any(junction =>
+                    junction.Id == state.JunctionId &&
+                    junction.ConfigurationJson != null))
+            .Select(state => state.JunctionId)
+            .ToListAsync(cancellationToken);
 
-            var updated = stateMachine.AdvanceTransition(observed, now);
-            if (!ReferenceEquals(updated, observed) && _states.TryUpdate(junctionId, updated, observed))
+        var advancedCount = 0;
+        foreach (var junctionId in dueJunctionIds)
+        {
+            var junctionLock = GetJunctionLock(junctionId);
+            await junctionLock.WaitAsync(cancellationToken);
+            try
             {
+                await using var transitionContext = await contextFactory.CreateDbContextAsync(cancellationToken);
+                await using var transaction = await transitionContext.Database.BeginTransactionAsync(cancellationToken);
+                var (configuration, persistedState) = await LoadForUpdateAsync(
+                    transitionContext,
+                    junctionId,
+                    cancellationToken);
+                var current = JunctionRuntimePersistenceMapper.ToRuntimeState(configuration, persistedState);
+                if (current.TransitionDeadlineAt is not { } deadline || now < deadline)
+                {
+                    await transaction.CommitAsync(cancellationToken);
+                    continue;
+                }
+
+                var updated = stateMachine.AdvanceTransition(current, now);
+                if (ReferenceEquals(updated, current))
+                {
+                    await transaction.CommitAsync(cancellationToken);
+                    continue;
+                }
+
+                JunctionRuntimePersistenceMapper.UpdateState(persistedState, updated);
+                var controllerState = await transitionContext.ControllerStates
+                    .SingleOrDefaultAsync(entity => entity.JunctionId == junctionId, cancellationToken);
+                if (controllerState is null)
+                {
+                    transitionContext.ControllerStates.Add(
+                        JunctionRuntimePersistenceMapper.CreateControllerState(updated));
+                }
+                else
+                {
+                    JunctionRuntimePersistenceMapper.UpdateControllerState(controllerState, updated, null);
+                }
+
+                AddTransitionAudit(transitionContext, current, updated, now);
+                await transitionContext.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                _states[junctionId] = updated;
                 advancedCount++;
+            }
+            finally
+            {
+                junctionLock.Release();
             }
         }
 
         return advancedCount;
     }
+
+    private async Task<(JunctionConfiguration Configuration, JunctionState State)> LoadForUpdateAsync(
+        FactoryTrafficDbContext dbContext,
+        string junctionId,
+        CancellationToken cancellationToken)
+    {
+        var configurationJson = await dbContext.Junctions
+            .AsNoTracking()
+            .Where(junction => junction.Id == junctionId)
+            .Select(junction => junction.ConfigurationJson)
+            .SingleOrDefaultAsync(cancellationToken);
+        if (string.IsNullOrWhiteSpace(configurationJson))
+        {
+            throw new KeyNotFoundException($"Junction '{junctionId}' is not registered with a persisted configuration.");
+        }
+
+        var persistedState = await dbContext.JunctionStates
+            .FromSqlInterpolated(
+                $"""
+                SELECT * FROM "JunctionStates"
+                WHERE "JunctionId" = {junctionId}
+                FOR UPDATE
+                """)
+            .SingleOrDefaultAsync(cancellationToken)
+            ?? throw new InvalidOperationException($"Junction '{junctionId}' has no persisted runtime state.");
+
+        return (
+            JunctionRuntimePersistenceMapper.DeserializeConfiguration(configurationJson),
+            persistedState);
+    }
+
+    private static void AddTransitionAudit(
+        FactoryTrafficDbContext dbContext,
+        JunctionRuntimeState previous,
+        JunctionRuntimeState current,
+        DateTimeOffset occurredAt)
+    {
+        if (!HasTransition(previous, current))
+        {
+            return;
+        }
+
+        dbContext.AuditEntries.Add(CreateTransitionAuditEntry(
+            current.JunctionId,
+            previous,
+            current,
+            occurredAt));
+    }
+
+    private static AuditEntry CreateTransitionAuditEntry(
+        string junctionId,
+        JunctionRuntimeState previous,
+        JunctionRuntimeState current,
+        DateTimeOffset occurredAt) =>
+        JunctionRuntimePersistenceMapper.CreateAuditEntry(
+            junctionId,
+            "TRANSITION",
+            null,
+            ToAuditMode(current.Mode),
+            new
+            {
+                before = new
+                {
+                    mode = previous.Mode.ToString(),
+                    phase = previous.CurrentPhase.ToString(),
+                    previous.ActiveMovementGroupId,
+                    previous.PendingMovementGroupId,
+                    previous.TransitionDeadlineAt
+                },
+                after = new
+                {
+                    mode = current.Mode.ToString(),
+                    phase = current.CurrentPhase.ToString(),
+                    current.ActiveMovementGroupId,
+                    current.PendingMovementGroupId,
+                    current.TransitionDeadlineAt
+                }
+            },
+            occurredAt);
+
+    private static bool HasTransition(JunctionRuntimeState previous, JunctionRuntimeState current) =>
+        previous.Mode != current.Mode ||
+        previous.CurrentPhase != current.CurrentPhase ||
+        previous.ActiveMovementGroupId != current.ActiveMovementGroupId ||
+        previous.PendingMovementGroupId != current.PendingMovementGroupId ||
+        previous.ControllerStatus != current.ControllerStatus ||
+        previous.TransitionDeadlineAt != current.TransitionDeadlineAt ||
+        !SignalPlansMatch(previous.DesiredSignals, current.DesiredSignals) ||
+        previous.ActualSignals.IsKnown != current.ActualSignals.IsKnown ||
+        (previous.ActualSignals.Signals is not null &&
+         current.ActualSignals.Signals is not null &&
+         !SignalPlansMatch(previous.ActualSignals.Signals, current.ActualSignals.Signals));
+
+    private static bool SignalPlansMatch(SignalPlan left, SignalPlan right) =>
+        left.Signals.Count == right.Signals.Count &&
+        left.Signals.All(signal =>
+            right.Signals.TryGetValue(signal.Key, out var color) && color == signal.Value);
+
+    private static string ToAuditMode(JunctionMode mode) => mode.ToString().ToUpperInvariant();
+
+    private static bool IsUniqueViolation(DbUpdateException exception) =>
+        exception.InnerException is PostgresException
+        {
+            SqlState: PostgresErrorCodes.UniqueViolation
+        };
+
+    private SemaphoreSlim GetJunctionLock(string junctionId) =>
+        _junctionLocks.GetOrAdd(junctionId, _ => new SemaphoreSlim(1, 1));
 }

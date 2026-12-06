@@ -9,7 +9,9 @@ namespace FactoryTraffic.Api.Controllers;
 /// <summary>Accepts idempotent vehicle arrival and clearance events.</summary>
 [ApiController]
 [Route("api/telemetry/events")]
-public sealed class TelemetryEventsController(ITelemetryIngestionService ingestionService) : ControllerBase
+public sealed class TelemetryEventsController(
+    ITelemetryIngestionService ingestionService,
+    IJunctionRuntimeStore runtimeStore) : ControllerBase
 {
     private static readonly TimeSpan AllowedFutureClockSkew = TimeSpan.FromMinutes(5);
 
@@ -36,36 +38,54 @@ public sealed class TelemetryEventsController(ITelemetryIngestionService ingesti
                 request.EventType
             }.Any(string.IsNullOrWhiteSpace))
         {
-            return Problem(
-                statusCode: StatusCodes.Status400BadRequest,
-                title: "Invalid telemetry event",
-                detail: "Event, junction, vehicle, direction, vehicle type, and event type values are required.");
+                return await RejectAsync(
+                    request.JunctionId,
+                    "INVALID_TELEMETRY",
+                    "Invalid telemetry event",
+                    "Event, junction, vehicle, direction, vehicle type, and event type values are required.",
+                    cancellationToken);
         }
 
         if (!TryParseEventType(request.EventType, out var eventType))
         {
-            return Problem(
-                statusCode: StatusCodes.Status400BadRequest,
-                title: "Unsupported event type",
-                detail: "EventType must be VEHICLE_ARRIVED or VEHICLE_CLEARED.");
+                return await RejectAsync(
+                    request.JunctionId,
+                    "INVALID_EVENT_TYPE",
+                    "Unsupported event type",
+                    "EventType must be VEHICLE_ARRIVED or VEHICLE_CLEARED.",
+                    cancellationToken);
         }
 
         if (!TryParseVehicleType(request.VehicleType, out var vehicleType))
         {
-            return Problem(
-                statusCode: StatusCodes.Status400BadRequest,
-                title: "Unsupported vehicle type",
-                detail: "VehicleType must be EMERGENCY, TRUCK, FORKLIFT, or EMPLOYEE_VEHICLE.");
+                return await RejectAsync(
+                    request.JunctionId,
+                    "INVALID_VEHICLE_TYPE",
+                    "Unsupported vehicle type",
+                    "VehicleType must be EMERGENCY, TRUCK, FORKLIFT, or EMPLOYEE_VEHICLE.",
+                    cancellationToken);
         }
+
+            if (request.SequenceNo <= 0)
+            {
+                return await RejectAsync(
+                    request.JunctionId,
+                    "INVALID_SEQUENCE",
+                    "Invalid sequence number",
+                    "SequenceNo must be a positive integer.",
+                    cancellationToken);
+            }
 
         var occurredAt = request.OccurredAt!.Value;
         var now = DateTimeOffset.UtcNow;
         if (occurredAt == default || occurredAt > now + AllowedFutureClockSkew)
         {
-            return Problem(
-                statusCode: StatusCodes.Status400BadRequest,
-                title: "Invalid event timestamp",
-                detail: "OccurredAt must be specified and cannot be more than five minutes in the future.");
+                return await RejectAsync(
+                    request.JunctionId,
+                    "INVALID_EVENT_TIMESTAMP",
+                    "Invalid event timestamp",
+                    "OccurredAt must be specified and cannot be more than five minutes in the future.",
+                    cancellationToken);
         }
 
         var telemetryEvent = new VehicleTelemetryEvent(
@@ -101,6 +121,25 @@ public sealed class TelemetryEventsController(ITelemetryIngestionService ingesti
                 detail: $"Direction '{telemetryEvent.Direction}' is not configured for this junction."),
             _ => throw new ArgumentOutOfRangeException(nameof(result.Status))
         };
+    }
+
+    private async Task<ActionResult<TelemetryEventResponse>> RejectAsync(
+        string junctionId,
+        string errorCode,
+        string title,
+        string detail,
+        CancellationToken cancellationToken)
+    {
+        await runtimeStore.RecordErrorAsync(
+            junctionId,
+            errorCode,
+            detail,
+            DateTimeOffset.UtcNow,
+            cancellationToken);
+        return Problem(
+            statusCode: StatusCodes.Status400BadRequest,
+            title: title,
+            detail: detail);
     }
 
     private static TelemetryEventResponse ToResponse(

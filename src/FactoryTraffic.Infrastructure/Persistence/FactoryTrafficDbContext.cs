@@ -22,6 +22,7 @@ public sealed class FactoryTrafficDbContext(DbContextOptions<FactoryTrafficDbCon
             entity.HasKey(junction => junction.Id);
             entity.Property(junction => junction.Id).HasMaxLength(100);
             entity.Property(junction => junction.Name).HasMaxLength(200).IsRequired();
+            entity.Property(junction => junction.ConfigurationJson).HasColumnType("jsonb");
             entity.Property(junction => junction.CreatedAt).HasDefaultValueSql("CURRENT_TIMESTAMP");
         });
 
@@ -30,6 +31,8 @@ public sealed class FactoryTrafficDbContext(DbContextOptions<FactoryTrafficDbCon
             entity.HasKey(state => state.JunctionId);
             entity.Property(state => state.Mode).HasMaxLength(32).IsRequired();
             entity.Property(state => state.CurrentPhase).HasMaxLength(32).IsRequired();
+            entity.Property(state => state.ActiveMovementGroupId).HasMaxLength(100);
+            entity.Property(state => state.PendingMovementGroupId).HasMaxLength(100);
             entity.Property(state => state.DesiredSignalsJson).HasColumnType("jsonb");
             entity.Property(state => state.ActualSignalsJson).HasColumnType("jsonb");
             entity.Property(state => state.ControllerStatus).HasMaxLength(32).IsRequired();
@@ -115,7 +118,35 @@ public sealed class FactoryTrafficDbContext(DbContextOptions<FactoryTrafficDbCon
             entity.HasOne(entry => entry.Junction)
                 .WithMany(junction => junction.AuditEntries)
                 .HasForeignKey(entry => entry.JunctionId)
-                .OnDelete(DeleteBehavior.Cascade);
+                .OnDelete(DeleteBehavior.Restrict);
         });
+    }
+
+    public override int SaveChanges() => SaveChanges(acceptAllChangesOnSuccess: true);
+
+    public override int SaveChanges(bool acceptAllChangesOnSuccess)
+    {
+        EnsureAuditEntriesAreAppendOnly();
+        return base.SaveChanges(acceptAllChangesOnSuccess);
+    }
+
+    public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default) =>
+        SaveChangesAsync(acceptAllChangesOnSuccess: true, cancellationToken);
+
+    public override Task<int> SaveChangesAsync(
+        bool acceptAllChangesOnSuccess,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureAuditEntriesAreAppendOnly();
+        return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+    }
+
+    private void EnsureAuditEntriesAreAppendOnly()
+    {
+        if (ChangeTracker.Entries<AuditEntry>().Any(entry =>
+                entry.State is EntityState.Modified or EntityState.Deleted))
+        {
+            throw new InvalidOperationException("Audit entries are append-only and cannot be changed or deleted.");
+        }
     }
 }

@@ -44,6 +44,12 @@ Content-Type: application/json
 ### Read current junction state
 GET {{baseUrl}}/api/junctions/junction-a
 
+### Read recent audit history
+GET {{baseUrl}}/api/junctions/junction-a/history?limit=100
+
+### Filter audit history by event type, direction, mode, and time
+GET {{baseUrl}}/api/junctions/junction-a/history?eventType=VEHICLE_ARRIVED&direction=north&mode=AUTOMATIC&from=2026-12-06T00:00:00Z&to=2026-12-06T23:59:59Z
+
 ### Record a vehicle arrival
 POST {{baseUrl}}/api/telemetry/events
 Content-Type: application/json

@@ -137,6 +137,9 @@ namespace FactoryTraffic.Infrastructure.Persistence.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)");
 
+                    b.Property<string>("ConfigurationJson")
+                        .HasColumnType("jsonb");
+
                     b.Property<DateTimeOffset>("CreatedAt")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("timestamp with time zone")
@@ -158,6 +161,10 @@ namespace FactoryTraffic.Infrastructure.Persistence.Migrations
             modelBuilder.Entity("FactoryTraffic.Infrastructure.Persistence.Entities.JunctionState", b =>
                 {
                     b.Property<string>("JunctionId")
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<string>("ActiveMovementGroupId")
+                        .HasMaxLength(100)
                         .HasColumnType("character varying(100)");
 
                     b.Property<string>("ActualSignalsJson")
@@ -182,6 +189,10 @@ namespace FactoryTraffic.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)");
+
+                    b.Property<string>("PendingMovementGroupId")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
 
                     b.Property<DateTimeOffset?>("TransitionDeadlineAt")
                         .HasColumnType("timestamp with time zone");
@@ -305,7 +316,7 @@ namespace FactoryTraffic.Infrastructure.Persistence.Migrations
                     b.HasOne("FactoryTraffic.Infrastructure.Persistence.Entities.Junction", "Junction")
                         .WithMany("AuditEntries")
                         .HasForeignKey("JunctionId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
                     b.Navigation("Junction");

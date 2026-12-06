@@ -1,6 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using FactoryTraffic.Api.Contracts;
+using FactoryTraffic.Api.Services;
+using FactoryTraffic.Domain.State;
 using FactoryTraffic.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -12,6 +16,11 @@ namespace FactoryTraffic.Api.Tests;
 
 public sealed class TelemetryEventsApiTests : IAsyncLifetime
 {
+    private static readonly JsonSerializerOptions ApiJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
+
     private readonly string _connectionString = GetConnectionString();
     private WebApplicationFactory<Program> _factory = null!;
     private HttpClient _client = null!;
@@ -161,12 +170,119 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
         Assert.Equal(0, await ReadQueueCountAsync());
     }
 
-    public async Task InitializeAsync()
+    [Fact]
+    public async Task RestartRestoresConfigurationRuntimeStateAndTransitionDeadline()
     {
         await StartApiAsync();
+        await CreateJunctionAsync();
+
+        using var telemetryResponse = await _client.PostAsJsonAsync(
+            "/api/telemetry/events",
+            CreateEventPayload("persisted-arrival", 1));
+        Assert.Equal(HttpStatusCode.OK, telemetryResponse.StatusCode);
+
+        using var commandResponse = await _client.PostAsJsonAsync(
+            $"/api/junctions/{_junctionId}/commands",
+            new { command = "MANUAL_GREEN_REQUEST", movementGroupId = "north-south" });
+        Assert.Equal(HttpStatusCode.OK, commandResponse.StatusCode);
+
+        var runtimeStore = _factory.Services.GetRequiredService<IJunctionRuntimeStore>();
+        var reportedAt = DateTimeOffset.UtcNow;
+        var report = await runtimeStore.ReportControllerSignalsAsync(
+            _junctionId!,
+            SignalPlan.AllRed(["north", "south", "east", "west"]),
+            reportedAt,
+            CancellationToken.None);
+        var persistedDeadline = NormalizeToMicroseconds(reportedAt.AddSeconds(2));
+        Assert.Equal(persistedDeadline, NormalizeToMicroseconds(report.TransitionDeadlineAt!.Value));
+
+        await RestartApiAsync();
+
+        using var stateResponse = await _client.GetAsync($"/api/junctions/{_junctionId}");
+        Assert.Equal(HttpStatusCode.OK, stateResponse.StatusCode);
+        var restoredState = await stateResponse.Content.ReadFromJsonAsync<JunctionRuntimeResponse>(ApiJsonOptions);
+        Assert.NotNull(restoredState);
+        Assert.Equal(_junctionId, restoredState.JunctionId);
+        Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Manual, restoredState.Mode);
+        Assert.Equal(FactoryTraffic.Domain.Enums.SignalPhase.AllRed, restoredState.CurrentPhase);
+        Assert.Equal("north-south", restoredState.PendingMovementGroupId);
+        Assert.Equal(persistedDeadline, restoredState.TransitionDeadlineAt);
+        Assert.Equal(FactoryTraffic.Domain.Enums.SignalColor.Red, restoredState.DesiredSignals["north"]);
+        Assert.Equal(FactoryTraffic.Domain.Enums.SignalColor.Red, restoredState.ActualSignals!["north"]);
+        Assert.Equal(1, await ReadQueueCountAsync());
+
+        using var restoredConfigurationEvent = await _client.PostAsJsonAsync(
+            "/api/telemetry/events",
+            CreateEventPayload("persisted-south-arrival", 2, direction: "south"));
+        Assert.Equal(HttpStatusCode.OK, restoredConfigurationEvent.StatusCode);
+
+        var restoredStore = _factory.Services.GetRequiredService<IJunctionRuntimeStore>();
+        var advancedCount = await restoredStore.AdvanceDueTransitionsAsync(
+            restoredState.TransitionDeadlineAt!.Value,
+            CancellationToken.None);
+        Assert.Equal(1, advancedCount);
+
+        using var advancedResponse = await _client.GetAsync($"/api/junctions/{_junctionId}");
+        var advancedState = await advancedResponse.Content.ReadFromJsonAsync<JunctionRuntimeResponse>(ApiJsonOptions);
+        Assert.NotNull(advancedState);
+        Assert.Equal(FactoryTraffic.Domain.Enums.SignalPhase.Green, advancedState.CurrentPhase);
+        Assert.Equal("north-south", advancedState.ActiveMovementGroupId);
+    }
+
+    [Fact]
+    public async Task HistorySupportsEventTypeDirectionAndModeFilters()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+        using var eventResponse = await _client.PostAsJsonAsync(
+            "/api/telemetry/events",
+            CreateEventPayload("history-arrival", 1));
+        Assert.Equal(HttpStatusCode.OK, eventResponse.StatusCode);
+
+        using var filteredHistory = await _client.GetAsync(
+            $"/api/junctions/{_junctionId}/history?eventType=vehicle_arrived&direction=NORTH&mode=automatic");
+        using var unmatchedHistory = await _client.GetAsync(
+            $"/api/junctions/{_junctionId}/history?eventType=COMMAND&mode=MANUAL");
+
+        Assert.Equal(HttpStatusCode.OK, filteredHistory.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, unmatchedHistory.StatusCode);
+        var entries = await filteredHistory.Content.ReadFromJsonAsync<AuditEntryResponse[]>();
+        var unmatched = await unmatchedHistory.Content.ReadFromJsonAsync<AuditEntryResponse[]>();
+        Assert.NotNull(entries);
+        Assert.NotNull(unmatched);
+        var entry = Assert.Single(entries);
+        Assert.Equal("VEHICLE_ARRIVED", entry.EventType);
+        Assert.Equal("north", entry.Direction);
+        Assert.Equal("AUTOMATIC", entry.Mode);
+        Assert.Empty(unmatched);
+    }
+
+    [Fact]
+    public async Task AuditEntriesCannotBeModifiedThroughDbContext()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+        using var eventResponse = await _client.PostAsJsonAsync(
+            "/api/telemetry/events",
+            CreateEventPayload("immutable-audit-entry", 1));
+        Assert.Equal(HttpStatusCode.OK, eventResponse.StatusCode);
+
         using var scope = _factory.Services.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<FactoryTrafficDbContext>();
+        var entry = await dbContext.AuditEntries.FirstAsync(audit => audit.JunctionId == _junctionId);
+        dbContext.Entry(entry).State = EntityState.Modified;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => dbContext.SaveChangesAsync());
+    }
+
+    public async Task InitializeAsync()
+    {
+        var options = new DbContextOptionsBuilder<FactoryTrafficDbContext>()
+            .UseNpgsql(_connectionString)
+            .Options;
+        await using var dbContext = new FactoryTrafficDbContext(options);
         await dbContext.Database.MigrateAsync();
+        await StartApiAsync();
     }
 
     public async Task DisposeAsync()
@@ -175,6 +291,9 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
         {
             using var scope = _factory.Services.CreateScope();
             var dbContext = scope.ServiceProvider.GetRequiredService<FactoryTrafficDbContext>();
+            await dbContext.AuditEntries
+                .Where(entry => entry.JunctionId == _junctionId)
+                .ExecuteDeleteAsync();
             await dbContext.Junctions
                 .Where(junction => junction.Id == _junctionId)
                 .ExecuteDeleteAsync();
@@ -185,6 +304,15 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
         {
             await _factory.DisposeAsync();
         }
+    }
+
+    private async Task RestartApiAsync()
+    {
+        _client.Dispose();
+        await _factory.DisposeAsync();
+        _factory = null!;
+        _client = null!;
+        await StartApiAsync();
     }
 
     private Task StartApiAsync()
@@ -282,4 +410,7 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
             ?? throw new InvalidOperationException(
                 "Telemetry API tests require the FactoryTraffic connection string in API user-secrets or ConnectionStrings__FactoryTraffic.");
     }
+
+    private static DateTimeOffset NormalizeToMicroseconds(DateTimeOffset value) =>
+        new(value.UtcTicks - value.UtcTicks % 10, TimeSpan.Zero);
 }

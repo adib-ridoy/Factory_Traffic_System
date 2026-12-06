@@ -15,7 +15,9 @@ public sealed class JunctionsController(IJunctionRuntimeStore runtimeStore) : Co
     [ProducesResponseType(typeof(JunctionRuntimeResponse), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
-    public ActionResult<JunctionRuntimeResponse> Create(CreateJunctionRequest request)
+    public async Task<ActionResult<JunctionRuntimeResponse>> Create(
+        CreateJunctionRequest request,
+        CancellationToken cancellationToken)
     {
         if (request.MovementGroups.Any(group => group is null))
         {
@@ -46,7 +48,10 @@ public sealed class JunctionsController(IJunctionRuntimeStore runtimeStore) : Co
                 detail: exception.Message);
         }
 
-        if (!runtimeStore.TryRegister(configuration))
+        if (!await runtimeStore.TryRegisterAsync(
+                configuration,
+                DateTimeOffset.UtcNow,
+                cancellationToken))
         {
             return Problem(
                 statusCode: StatusCodes.Status409Conflict,
@@ -65,7 +70,9 @@ public sealed class JunctionsController(IJunctionRuntimeStore runtimeStore) : Co
     [HttpGet("{junctionId}")]
     [ProducesResponseType(typeof(JunctionRuntimeResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public ActionResult<JunctionRuntimeResponse> GetById(string junctionId)
+    public ActionResult<JunctionRuntimeResponse> GetById(
+        string junctionId,
+        CancellationToken cancellationToken)
     {
         var state = runtimeStore.Find(junctionId);
         return state is null

@@ -29,6 +29,14 @@ public sealed class TelemetryIngestionService(
             string.Equals(direction, telemetryEvent.Direction, StringComparison.OrdinalIgnoreCase));
         if (canonicalDirection is null)
         {
+            dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+                junctionState.JunctionId,
+                "ERROR",
+                telemetryEvent.Direction,
+                junctionState.Mode.ToString().ToUpperInvariant(),
+                new { code = "INVALID_DIRECTION", telemetryEvent.EventId, telemetryEvent.Direction },
+                receivedAt));
+            await dbContext.SaveChangesAsync(cancellationToken);
             return Result(TelemetryIngestionStatus.InvalidDirection);
         }
 
@@ -64,6 +72,18 @@ public sealed class TelemetryIngestionService(
             var status = Matches(existingEvent, canonicalEvent)
                 ? TelemetryIngestionStatus.Duplicate
                 : TelemetryIngestionStatus.EventIdConflict;
+            if (status == TelemetryIngestionStatus.EventIdConflict)
+            {
+                dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+                    canonicalEvent.JunctionId,
+                    "ERROR",
+                    canonicalEvent.Direction,
+                    junctionState.Mode.ToString().ToUpperInvariant(),
+                    new { code = "EVENT_ID_REUSED", canonicalEvent.EventId },
+                    receivedAt));
+                await dbContext.SaveChangesAsync(cancellationToken);
+            }
+
             var currentCount = await GetQueueCountAsync(canonicalEvent, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return new TelemetryIngestionResult(status, currentCount, receivedAt);
@@ -97,6 +117,18 @@ public sealed class TelemetryIngestionService(
             var status = Matches(existingEvent, canonicalEvent)
                 ? TelemetryIngestionStatus.Duplicate
                 : TelemetryIngestionStatus.EventIdConflict;
+            if (status == TelemetryIngestionStatus.EventIdConflict)
+            {
+                dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+                    canonicalEvent.JunctionId,
+                    "ERROR",
+                    canonicalEvent.Direction,
+                    junctionState.Mode.ToString().ToUpperInvariant(),
+                    new { code = "EVENT_ID_REUSED", canonicalEvent.EventId },
+                    receivedAt));
+                await dbContext.SaveChangesAsync(cancellationToken);
+            }
+
             var currentCount = await GetQueueCountAsync(canonicalEvent, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return new TelemetryIngestionResult(status, currentCount, receivedAt);
@@ -104,6 +136,21 @@ public sealed class TelemetryIngestionService(
 
         if (canonicalEvent.SequenceNo <= cursor.LastSequenceNo)
         {
+            dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+                canonicalEvent.JunctionId,
+                "ERROR",
+                canonicalEvent.Direction,
+                junctionState.Mode.ToString().ToUpperInvariant(),
+                new
+                {
+                    code = "STALE_SEQUENCE",
+                    canonicalEvent.EventId,
+                    canonicalEvent.VehicleId,
+                    receivedSequenceNo = canonicalEvent.SequenceNo,
+                    lastSequenceNo = cursor.LastSequenceNo
+                },
+                receivedAt));
+            await dbContext.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return Result(TelemetryIngestionStatus.StaleSequence);
         }
@@ -121,6 +168,21 @@ public sealed class TelemetryIngestionService(
             ReceivedAt = receivedAt
         };
         dbContext.TelemetryEvents.Add(persistedEvent);
+        dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
+            canonicalEvent.JunctionId,
+            canonicalEvent.EventType == TelemetryEventType.VehicleArrived
+                ? "VEHICLE_ARRIVED"
+                : "VEHICLE_CLEARED",
+            canonicalEvent.Direction,
+            junctionState.Mode.ToString().ToUpperInvariant(),
+            new
+            {
+                canonicalEvent.EventId,
+                canonicalEvent.VehicleId,
+                VehicleType = canonicalEvent.VehicleType.ToString(),
+                canonicalEvent.SequenceNo
+            },
+            receivedAt));
 
         cursor.LastSequenceNo = canonicalEvent.SequenceNo;
         cursor.UpdatedAt = receivedAt;
@@ -166,10 +228,26 @@ public sealed class TelemetryIngestionService(
                 var duplicateStatus = Matches(winner, canonicalEvent)
                     ? TelemetryIngestionStatus.Duplicate
                     : TelemetryIngestionStatus.EventIdConflict;
+                if (duplicateStatus == TelemetryIngestionStatus.EventIdConflict)
+                {
+                    await runtimeStore.RecordErrorAsync(
+                        canonicalEvent.JunctionId,
+                        "EVENT_ID_REUSED",
+                        $"Event ID '{canonicalEvent.EventId}' was reused with a different payload.",
+                        receivedAt,
+                        cancellationToken);
+                }
+
                 var currentCount = await GetQueueCountAsync(canonicalEvent, cancellationToken);
                 return new TelemetryIngestionResult(duplicateStatus, currentCount, receivedAt);
             }
 
+            await runtimeStore.RecordErrorAsync(
+                canonicalEvent.JunctionId,
+                "STALE_SEQUENCE",
+                $"Sequence {canonicalEvent.SequenceNo} conflicts with an already persisted event.",
+                receivedAt,
+                cancellationToken);
             return Result(TelemetryIngestionStatus.StaleSequence);
         }
 
