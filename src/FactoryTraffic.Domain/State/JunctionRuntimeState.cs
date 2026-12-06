@@ -70,6 +70,26 @@ public sealed class JunctionRuntimeState
             throw new ArgumentException("Desired signals must specify every configured direction exactly once.", nameof(desiredSignals));
         }
 
+        var expectedSignals = currentPhase switch
+        {
+            SignalPhase.Green => SignalPlan.ForMovementGroup(
+                configuration,
+                activeMovementGroupId!,
+                SignalColor.Green),
+            SignalPhase.Yellow => SignalPlan.ForMovementGroup(
+                configuration,
+                activeMovementGroupId!,
+                SignalColor.Yellow),
+            SignalPhase.AllRed => SignalPlan.AllRed(configuration.Directions),
+            _ => throw new ArgumentOutOfRangeException(nameof(currentPhase))
+        };
+        if (!SignalPlansMatch(DesiredSignals, expectedSignals))
+        {
+            throw new ArgumentException(
+                "Desired signals must match the configured movement group and current phase.",
+                nameof(desiredSignals));
+        }
+
         ActualSignals = actualSignals ?? ActualSignalSnapshot.Unknown;
         if (ActualSignals.IsKnown &&
             (ActualSignals.Signals is null || !ActualSignals.Signals.MatchesDirections(configuration.Directions)))
@@ -94,4 +114,9 @@ public sealed class JunctionRuntimeState
     public DateTimeOffset? TransitionDeadlineAt { get; }
     public DateTimeOffset UpdatedAt { get; }
     public string? PendingMovementGroupId { get; }
+
+    private static bool SignalPlansMatch(SignalPlan left, SignalPlan right) =>
+        left.Signals.Count == right.Signals.Count &&
+        left.Signals.All(signal =>
+            right.Signals.TryGetValue(signal.Key, out var color) && color == signal.Value);
 }

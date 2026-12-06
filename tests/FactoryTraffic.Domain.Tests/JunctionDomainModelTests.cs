@@ -79,6 +79,25 @@ public sealed class JunctionDomainModelTests
     }
 
     [Fact]
+    public void RuntimeStateRejectsConflictingGreenMovementGroups()
+    {
+        var configuration = CreateFourWayConfiguration();
+        var conflictingSignals = new SignalPlan(
+        [
+            new("north", SignalColor.Green),
+            new("south", SignalColor.Green),
+            new("east", SignalColor.Green),
+            new("west", SignalColor.Green)
+        ]);
+
+        Assert.Throws<ArgumentException>(() => new JunctionRuntimeState(
+            configuration,
+            currentPhase: SignalPhase.Green,
+            activeMovementGroupId: "north-south",
+            desiredSignals: conflictingSignals));
+    }
+
+    [Fact]
     public void RuntimeStateKeepsDesiredAndActualSignalsSeparate()
     {
         var configuration = CreateFourWayConfiguration();
