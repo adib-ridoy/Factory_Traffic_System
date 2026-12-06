@@ -483,7 +483,7 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task RestartRestoresConfigurationRuntimeStateAndTransitionDeadline()
+    public async Task RestartRequestsAllRedAndResumesOnlyAfterControllerConfirmation()
     {
         await StartApiAsync();
         await CreateJunctionAsync();
@@ -518,19 +518,77 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
         Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Manual, restoredState.Mode);
         Assert.Equal(FactoryTraffic.Domain.Enums.SignalPhase.AllRed, restoredState.CurrentPhase);
         Assert.Equal("north-south", restoredState.PendingMovementGroupId);
-        Assert.Equal(persistedDeadline, restoredState.TransitionDeadlineAt);
+        Assert.Null(restoredState.TransitionDeadlineAt);
         Assert.Equal(FactoryTraffic.Domain.Enums.SignalColor.Red, restoredState.DesiredSignals["north"]);
-        Assert.Equal(FactoryTraffic.Domain.Enums.SignalColor.Red, restoredState.ActualSignals!["north"]);
+        Assert.Null(restoredState.ActualSignals);
+        Assert.Equal(FactoryTraffic.Domain.Enums.ControllerStatus.Pending, restoredState.ControllerStatus);
+        Assert.NotNull(restoredState.PendingControllerCommandId);
         Assert.Equal(1, await ReadQueueCountAsync());
+        var recoveryCommandId = restoredState.PendingControllerCommandId;
+
+        await RestartApiAsync();
+
+        using var resumedRecoveryResponse = await _client.GetAsync($"/api/junctions/{_junctionId}");
+        var resumedRecoveryState = await resumedRecoveryResponse.Content
+            .ReadFromJsonAsync<JunctionRuntimeResponse>(ApiJsonOptions);
+        Assert.NotNull(resumedRecoveryState);
+        Assert.Equal(recoveryCommandId, resumedRecoveryState.PendingControllerCommandId);
+        Assert.Null(resumedRecoveryState.ActualSignals);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var dbContext = scope.ServiceProvider.GetRequiredService<FactoryTrafficDbContext>();
+            var recoveryDetails = await dbContext.AuditEntries
+                .Where(entry =>
+                    entry.JunctionId == _junctionId &&
+                    entry.EventType == "STATE_RECOVERED")
+                .OrderByDescending(entry => entry.OccurredAt)
+                .Select(entry => entry.DetailsJson)
+                .FirstAsync();
+            using var details = JsonDocument.Parse(recoveryDetails);
+            Assert.Equal(
+                "AllRed",
+                details.RootElement.GetProperty("previousPhase").GetString());
+            Assert.Equal(
+                persistedDeadline,
+                NormalizeToMicroseconds(
+                    details.RootElement
+                        .GetProperty("previousTransitionDeadlineAt")
+                        .GetDateTimeOffset()));
+            Assert.Equal(
+                "RECOVERY_SET_ALL_RED",
+                await dbContext.ControllerCommands
+                    .Where(command => command.Id == recoveryCommandId)
+                    .Select(command => command.CommandType)
+                    .SingleAsync());
+            Assert.Equal(
+                1,
+                await dbContext.ControllerCommands.CountAsync(command =>
+                    command.JunctionId == _junctionId &&
+                    command.CommandType == "RECOVERY_SET_ALL_RED" &&
+                    command.Status == "PENDING"));
+        }
 
         using var restoredConfigurationEvent = await _client.PostAsJsonAsync(
             "/api/telemetry/events",
             CreateEventPayload("persisted-south-arrival", 2, direction: "south"));
         Assert.Equal(HttpStatusCode.OK, restoredConfigurationEvent.StatusCode);
 
+        using var recoveryAck = await _client.PostAsJsonAsync(
+            "/api/controller/ack",
+            new { junctionId = _junctionId, status = "ACK" });
+        Assert.Equal(HttpStatusCode.OK, recoveryAck.StatusCode);
+        using var confirmedStateResponse = await _client.GetAsync($"/api/junctions/{_junctionId}");
+        var confirmedState = await confirmedStateResponse.Content
+            .ReadFromJsonAsync<JunctionRuntimeResponse>(ApiJsonOptions);
+        Assert.NotNull(confirmedState);
+        Assert.Equal(FactoryTraffic.Domain.Enums.ControllerStatus.Online, confirmedState.ControllerStatus);
+        Assert.Equal(FactoryTraffic.Domain.Enums.SignalColor.Red, confirmedState.ActualSignals!["north"]);
+        Assert.NotNull(confirmedState.TransitionDeadlineAt);
+
         var restoredStore = _factory.Services.GetRequiredService<IJunctionRuntimeStore>();
         var advancedCount = await restoredStore.AdvanceDueTransitionsAsync(
-            restoredState.TransitionDeadlineAt!.Value,
+            confirmedState.TransitionDeadlineAt.Value,
             CancellationToken.None);
         Assert.Equal(1, advancedCount);
 
@@ -539,6 +597,8 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
         Assert.NotNull(advancedState);
         Assert.Equal(FactoryTraffic.Domain.Enums.SignalPhase.Green, advancedState.CurrentPhase);
         Assert.Equal("north-south", advancedState.ActiveMovementGroupId);
+        Assert.Equal(FactoryTraffic.Domain.Enums.SignalColor.Red, advancedState.ActualSignals!["north"]);
+        Assert.NotNull(advancedState.PendingControllerCommandId);
     }
 
     [Fact]

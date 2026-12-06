@@ -25,55 +25,164 @@ public sealed class JunctionRuntimeStore(
 
     public async Task InitializeAsync(CancellationToken cancellationToken)
     {
-        await using var dbContext = await contextFactory.CreateDbContextAsync(cancellationToken);
-        var junctions = await dbContext.Junctions
-            .Include(junction => junction.State)
-            .Include(junction => junction.Controller)
-            .ToListAsync(cancellationToken);
-
-        foreach (var junction in junctions)
+        List<(string Id, string? ConfigurationJson)> junctions;
+        await using (var dbContext = await contextFactory.CreateDbContextAsync(cancellationToken))
         {
-            if (string.IsNullOrWhiteSpace(junction.ConfigurationJson))
+            var junctionData = await dbContext.Junctions
+                .AsNoTracking()
+                .Select(junction => new { junction.Id, junction.ConfigurationJson })
+                .ToListAsync(cancellationToken);
+            junctions = junctionData
+                .Select(junction => (junction.Id, junction.ConfigurationJson))
+                .ToList();
+        }
+
+        foreach (var (junctionId, configurationJson) in junctions)
+        {
+            if (string.IsNullOrWhiteSpace(configurationJson))
             {
                 logger.LogWarning(
                     "Junction {JunctionId} has no persisted configuration and was not restored.",
-                    junction.Id);
+                    junctionId);
                 continue;
             }
 
-            var configuration = JunctionRuntimePersistenceMapper.DeserializeConfiguration(
-                junction.ConfigurationJson);
-            var state = junction.State is null
-                ? new JunctionRuntimeState(configuration)
-                : JunctionRuntimePersistenceMapper.ToRuntimeState(configuration, junction.State);
-            if (junction.State is null)
+            var junctionLock = GetJunctionLock(junctionId);
+            await junctionLock.WaitAsync(cancellationToken);
+            try
             {
-                dbContext.JunctionStates.Add(JunctionRuntimePersistenceMapper.CreateState(state));
+                await using var dbContext = await contextFactory.CreateDbContextAsync(cancellationToken);
+                await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+                var junction = await dbContext.Junctions
+                    .FromSqlInterpolated(
+                        $"""
+                        SELECT * FROM "Junctions"
+                        WHERE "Id" = {junctionId}
+                        FOR UPDATE
+                        """)
+                    .SingleOrDefaultAsync(cancellationToken);
+                if (junction is null || string.IsNullOrWhiteSpace(junction.ConfigurationJson))
+                {
+                    await transaction.CommitAsync(cancellationToken);
+                    continue;
+                }
+
+                var configuration = JunctionRuntimePersistenceMapper.DeserializeConfiguration(
+                    junction.ConfigurationJson);
+                var persistedState = await dbContext.JunctionStates
+                    .FromSqlInterpolated(
+                        $"""
+                        SELECT * FROM "JunctionStates"
+                        WHERE "JunctionId" = {junctionId}
+                        FOR UPDATE
+                        """)
+                    .SingleOrDefaultAsync(cancellationToken);
+                var current = persistedState is null
+                    ? new JunctionRuntimeState(configuration)
+                    : JunctionRuntimePersistenceMapper.ToRuntimeState(configuration, persistedState);
+                var now = DateTimeOffset.UtcNow;
+
+                var pendingCommand = current.PendingControllerCommandId is { } pendingCommandId
+                    ? await dbContext.ControllerCommands.SingleOrDefaultAsync(
+                        command =>
+                            command.Id == pendingCommandId &&
+                            command.JunctionId == junctionId &&
+                            command.Status == "PENDING",
+                        cancellationToken)
+                    : null;
+                if (pendingCommand is
+                    {
+                        CommandType: "RECOVERY_SET_ALL_RED",
+                        DeadlineAt: { } deadline
+                    } &&
+                    deadline > now &&
+                    !current.ActualSignals.IsKnown &&
+                    current.CurrentPhase == SignalPhase.AllRed)
+                {
+                    var existingController = await dbContext.ControllerStates
+                        .SingleOrDefaultAsync(controller => controller.JunctionId == junctionId, cancellationToken);
+                    if (existingController is null)
+                    {
+                        dbContext.ControllerStates.Add(
+                            JunctionRuntimePersistenceMapper.CreateControllerState(current));
+                        await dbContext.SaveChangesAsync(cancellationToken);
+                    }
+
+                    await transaction.CommitAsync(cancellationToken);
+                    _states[junctionId] = current;
+                    logger.LogInformation(
+                        "Resuming pending all-red controller recovery for junction {JunctionId}.",
+                        junctionId);
+                    continue;
+                }
+
+                var recovered = stateMachine.RecoverAfterRestart(current, now)
+                    .WithPendingControllerCommandId(null);
+                recovered = await PrepareControllerCommandAsync(
+                    dbContext,
+                    current,
+                    recovered,
+                    now,
+                    cancellationToken,
+                    force: true,
+                    commandType: "RECOVERY_SET_ALL_RED");
+                if (persistedState is null)
+                {
+                    dbContext.JunctionStates.Add(JunctionRuntimePersistenceMapper.CreateState(recovered));
+                }
+                else
+                {
+                    JunctionRuntimePersistenceMapper.UpdateState(persistedState, recovered);
+                }
+
+                var controller = await dbContext.ControllerStates
+                    .SingleOrDefaultAsync(entity => entity.JunctionId == junctionId, cancellationToken);
+                if (controller is null)
+                {
+                    dbContext.ControllerStates.Add(
+                        JunctionRuntimePersistenceMapper.CreateControllerState(recovered));
+                }
+                else
+                {
+                    JunctionRuntimePersistenceMapper.UpdateControllerState(controller, recovered, null);
+                }
+
                 dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
-                    junction.Id,
+                    junctionId,
                     "STATE_RECOVERED",
                     null,
-                    ToAuditMode(state.Mode),
-                    new { reason = "Missing runtime state; initialized to fail-safe all-red." },
-                    DateTimeOffset.UtcNow));
-            }
+                    ToAuditMode(recovered.Mode),
+                    new
+                    {
+                        previousMode = current.Mode.ToString(),
+                        previousPhase = current.CurrentPhase.ToString(),
+                        previousActiveMovementGroupId = current.ActiveMovementGroupId,
+                        previousPendingMovementGroupId = current.PendingMovementGroupId,
+                        previousTransitionDeadlineAt = current.TransitionDeadlineAt,
+                        previousActualStateKnown = current.ActualSignals.IsKnown,
+                        recoveryCommandId = recovered.PendingControllerCommandId,
+                        desiredSignals = recovered.DesiredSignals.Signals
+                    },
+                    now));
+                AddTransitionAudit(dbContext, current, recovered, now);
 
-            if (junction.Controller is null)
-            {
-                dbContext.ControllerStates.Add(JunctionRuntimePersistenceMapper.CreateControllerState(state));
+                await dbContext.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                _states[junctionId] = recovered;
             }
-            else if (junction.State is null)
+            finally
             {
-                JunctionRuntimePersistenceMapper.UpdateControllerState(
-                    junction.Controller,
-                    state,
-                    acknowledgedAt: null);
+                junctionLock.Release();
             }
-
-            _states[junction.Id] = state;
         }
 
-        await dbContext.SaveChangesAsync(cancellationToken);
+        foreach (var junctionId in _states.Keys)
+        {
+            await ReconcileEmergencyAsync(
+                junctionId,
+                DateTimeOffset.UtcNow,
+                cancellationToken);
+        }
     }
 
     public async Task<bool> TryRegisterAsync(
@@ -811,9 +920,12 @@ public sealed class JunctionRuntimeStore(
         JunctionRuntimeState previous,
         JunctionRuntimeState current,
         DateTimeOffset issuedAt,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool force = false,
+        string commandType = "SET_SIGNAL_PLAN")
     {
         var requiresControllerCommand =
+            force ||
             !SignalPlansMatch(previous.DesiredSignals, current.DesiredSignals) ||
             (current.Mode == JunctionMode.Degraded &&
              current.ActualSignals.IsKnown &&
@@ -842,7 +954,7 @@ public sealed class JunctionRuntimeStore(
         {
             Id = Guid.NewGuid(),
             JunctionId = current.JunctionId,
-            CommandType = "SET_SIGNAL_PLAN",
+            CommandType = commandType,
             DesiredSignalsJson = JunctionRuntimePersistenceMapper.SerializeSignals(current.DesiredSignals),
             Status = "PENDING",
             IssuedAt = issuedAt,

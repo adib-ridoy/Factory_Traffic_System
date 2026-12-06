@@ -247,6 +247,46 @@ public sealed class JunctionStateMachineTests
         Assert.All(failed.DesiredSignals.Signals.Values, color => Assert.Equal(SignalColor.Red, color));
     }
 
+    [Fact]
+    public void RestartRecoveryRequiresConfirmedAllRedBeforeStartingClearance()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var green = CreateNorthSouthGreenState();
+
+        var recovered = _stateMachine.RecoverAfterRestart(green, now);
+        var acknowledged = _stateMachine.ReportControllerSignals(
+            recovered,
+            SignalPlan.AllRed(_configuration.Directions),
+            now.AddSeconds(1));
+
+        Assert.Equal(SignalPhase.AllRed, recovered.CurrentPhase);
+        Assert.Equal("north-south", recovered.PendingMovementGroupId);
+        Assert.Equal(SignalPlan.AllRed(_configuration.Directions).Signals, recovered.DesiredSignals.Signals);
+        Assert.False(recovered.ActualSignals.IsKnown);
+        Assert.Equal(ControllerStatus.Pending, recovered.ControllerStatus);
+        Assert.Null(recovered.TransitionDeadlineAt);
+        Assert.Equal(now.AddSeconds(3), acknowledged.TransitionDeadlineAt);
+    }
+
+    [Fact]
+    public void RestartRecoveryExpiresAnElapsedManualLease()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var manual = _stateMachine.ApplyCommand(
+            new JunctionRuntimeState(_configuration),
+            JunctionCommand.ManualGreenRequest("north-south"),
+            now);
+
+        var recovered = _stateMachine.RecoverAfterRestart(
+            manual,
+            manual.ManualOverrideExpiresAt!.Value.AddSeconds(1));
+
+        Assert.Equal(JunctionMode.Automatic, recovered.Mode);
+        Assert.Null(recovered.ManualOverrideExpiresAt);
+        Assert.Equal(SignalPhase.AllRed, recovered.CurrentPhase);
+        Assert.False(recovered.ActualSignals.IsKnown);
+    }
+
     private JunctionRuntimeState CreateNorthSouthGreenState()
     {
         var greenSignals = SignalPlan.ForMovementGroup(

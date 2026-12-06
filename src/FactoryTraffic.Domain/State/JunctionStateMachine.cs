@@ -84,6 +84,39 @@ public sealed class JunctionStateMachine
             updatedAt: now);
     }
 
+    public JunctionRuntimeState RecoverAfterRestart(
+        JunctionRuntimeState state,
+        DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+
+        var mode = state.Mode == JunctionMode.Manual &&
+            state.ManualOverrideExpiresAt is { } expiry &&
+            now >= expiry
+                ? JunctionMode.Automatic
+                : state.Mode;
+        var pendingGroupId = mode == JunctionMode.Degraded
+            ? null
+            : state.CurrentPhase == SignalPhase.Green
+                ? state.PendingMovementGroupId ?? state.ActiveMovementGroupId
+                : state.PendingMovementGroupId;
+
+        return new JunctionRuntimeState(
+            state.Configuration,
+            mode,
+            SignalPhase.AllRed,
+            activeMovementGroupId: null,
+            desiredSignals: SignalPlan.AllRed(state.Configuration.Directions),
+            actualSignals: ActualSignalSnapshot.Unknown,
+            controllerStatus: ControllerStatus.Pending,
+            transitionDeadlineAt: null,
+            updatedAt: now,
+            pendingMovementGroupId: pendingGroupId,
+            manualOverrideExpiresAt: mode == JunctionMode.Manual
+                ? state.ManualOverrideExpiresAt
+                : null);
+    }
+
     public JunctionRuntimeState ReportControllerFailure(
         JunctionRuntimeState state,
         bool isOffline,
