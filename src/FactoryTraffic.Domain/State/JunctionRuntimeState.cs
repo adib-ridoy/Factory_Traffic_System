@@ -1,0 +1,75 @@
+using FactoryTraffic.Domain.Configuration;
+using FactoryTraffic.Domain.Enums;
+
+namespace FactoryTraffic.Domain.State;
+
+public sealed class JunctionRuntimeState
+{
+    public JunctionRuntimeState(
+        JunctionConfiguration configuration,
+        JunctionMode mode = JunctionMode.Automatic,
+        SignalPhase currentPhase = SignalPhase.AllRed,
+        string? activeMovementGroupId = null,
+        SignalPlan? desiredSignals = null,
+        ActualSignalSnapshot? actualSignals = null,
+        ControllerStatus controllerStatus = ControllerStatus.Unknown,
+        DateTimeOffset? transitionDeadlineAt = null,
+        DateTimeOffset? updatedAt = null)
+    {
+        Configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
+        if (!Enum.IsDefined(mode))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        }
+
+        if (!Enum.IsDefined(currentPhase))
+        {
+            throw new ArgumentOutOfRangeException(nameof(currentPhase));
+        }
+
+        if (!Enum.IsDefined(controllerStatus))
+        {
+            throw new ArgumentOutOfRangeException(nameof(controllerStatus));
+        }
+
+        if (activeMovementGroupId is not null &&
+            !configuration.MovementGroups.Any(group =>
+                string.Equals(group.Id, activeMovementGroupId, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException(
+                $"Movement group '{activeMovementGroupId}' is not configured for junction '{configuration.Id}'.",
+                nameof(activeMovementGroupId));
+        }
+
+        Mode = mode;
+        CurrentPhase = currentPhase;
+        ActiveMovementGroupId = activeMovementGroupId;
+        DesiredSignals = desiredSignals ?? SignalPlan.AllRed(configuration.Directions);
+        if (!DesiredSignals.MatchesDirections(configuration.Directions))
+        {
+            throw new ArgumentException("Desired signals must specify every configured direction exactly once.", nameof(desiredSignals));
+        }
+
+        ActualSignals = actualSignals ?? ActualSignalSnapshot.Unknown;
+        if (ActualSignals.IsKnown &&
+            (ActualSignals.Signals is null || !ActualSignals.Signals.MatchesDirections(configuration.Directions)))
+        {
+            throw new ArgumentException("Known actual signals must specify every configured direction exactly once.", nameof(actualSignals));
+        }
+
+        ControllerStatus = controllerStatus;
+        TransitionDeadlineAt = transitionDeadlineAt;
+        UpdatedAt = updatedAt ?? DateTimeOffset.UtcNow;
+    }
+
+    public JunctionConfiguration Configuration { get; }
+    public string JunctionId => Configuration.Id;
+    public JunctionMode Mode { get; }
+    public SignalPhase CurrentPhase { get; }
+    public string? ActiveMovementGroupId { get; }
+    public SignalPlan DesiredSignals { get; }
+    public ActualSignalSnapshot ActualSignals { get; }
+    public ControllerStatus ControllerStatus { get; }
+    public DateTimeOffset? TransitionDeadlineAt { get; }
+    public DateTimeOffset UpdatedAt { get; }
+}
