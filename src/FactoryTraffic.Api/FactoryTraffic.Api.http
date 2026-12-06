@@ -1,0 +1,6 @@
+@FactoryTraffic.Api_HostAddress = http://localhost:5289
+
+GET {{FactoryTraffic.Api_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
