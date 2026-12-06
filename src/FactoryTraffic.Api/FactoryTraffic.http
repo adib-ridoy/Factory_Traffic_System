@@ -1,0 +1,45 @@
+@baseUrl = http://localhost:5289
+
+### Create a dynamically configured four-way junction
+POST {{baseUrl}}/api/junctions
+Content-Type: application/json
+
+{
+  "id": "junction-a",
+  "name": "Junction A",
+  "directions": ["north", "south", "east", "west"],
+  "movementGroups": [
+    {
+      "id": "north-south",
+      "name": "North/South",
+      "directions": ["north", "south"],
+      "conflictsWithGroupIds": ["east-west"]
+    },
+    {
+      "id": "east-west",
+      "name": "East/West",
+      "directions": ["east", "west"],
+      "conflictsWithGroupIds": ["north-south"]
+    }
+  ]
+}
+
+### Request a green movement using intent, never raw signal colors
+POST {{baseUrl}}/api/junctions/junction-a/commands
+Content-Type: application/json
+
+{
+  "command": "MANUAL_GREEN_REQUEST",
+  "movementGroupId": "north-south"
+}
+
+### Return to automatic control
+POST {{baseUrl}}/api/junctions/junction-a/commands
+Content-Type: application/json
+
+{
+  "command": "RETURN_TO_AUTOMATIC"
+}
+
+### Read current junction state
+GET {{baseUrl}}/api/junctions/junction-a

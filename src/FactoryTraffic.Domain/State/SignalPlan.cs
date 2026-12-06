@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using FactoryTraffic.Domain.Configuration;
 using FactoryTraffic.Domain.Enums;
 
 namespace FactoryTraffic.Domain.State;
@@ -41,6 +42,31 @@ public sealed class SignalPlan
         ArgumentNullException.ThrowIfNull(directions);
         return new SignalPlan(directions.Select(direction =>
             new KeyValuePair<string, SignalColor>(direction, SignalColor.Red)));
+    }
+
+    public static SignalPlan ForMovementGroup(
+        JunctionConfiguration configuration,
+        string movementGroupId,
+        SignalColor color)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentException.ThrowIfNullOrWhiteSpace(movementGroupId);
+        if (color == SignalColor.Red || !Enum.IsDefined(color))
+        {
+            throw new ArgumentOutOfRangeException(nameof(color), "A movement group must be green or yellow.");
+        }
+
+        var group = configuration.MovementGroups.SingleOrDefault(candidate =>
+            string.Equals(candidate.Id, movementGroupId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new ArgumentException(
+                $"Movement group '{movementGroupId}' is not configured for junction '{configuration.Id}'.",
+                nameof(movementGroupId));
+        var activeDirections = new HashSet<string>(group.Directions, StringComparer.OrdinalIgnoreCase);
+
+        return new SignalPlan(configuration.Directions.Select(direction =>
+            new KeyValuePair<string, SignalColor>(
+                direction,
+                activeDirections.Contains(direction) ? color : SignalColor.Red)));
     }
 
     public bool MatchesDirections(IEnumerable<string> directions)

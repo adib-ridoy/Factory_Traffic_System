@@ -14,7 +14,8 @@ public sealed class JunctionRuntimeState
         ActualSignalSnapshot? actualSignals = null,
         ControllerStatus controllerStatus = ControllerStatus.Unknown,
         DateTimeOffset? transitionDeadlineAt = null,
-        DateTimeOffset? updatedAt = null)
+        DateTimeOffset? updatedAt = null,
+        string? pendingMovementGroupId = null)
     {
         Configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
         if (!Enum.IsDefined(mode))
@@ -41,6 +42,25 @@ public sealed class JunctionRuntimeState
                 nameof(activeMovementGroupId));
         }
 
+        if (pendingMovementGroupId is not null &&
+            !configuration.MovementGroups.Any(group =>
+                string.Equals(group.Id, pendingMovementGroupId, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException(
+                $"Movement group '{pendingMovementGroupId}' is not configured for junction '{configuration.Id}'.",
+                nameof(pendingMovementGroupId));
+        }
+
+        if ((currentPhase is SignalPhase.Green or SignalPhase.Yellow) && activeMovementGroupId is null)
+        {
+            throw new ArgumentException("Green and yellow phases must identify their active movement group.", nameof(activeMovementGroupId));
+        }
+
+        if (currentPhase == SignalPhase.Yellow && pendingMovementGroupId is null)
+        {
+            throw new ArgumentException("A yellow phase must identify the movement group requested next.", nameof(pendingMovementGroupId));
+        }
+
         Mode = mode;
         CurrentPhase = currentPhase;
         ActiveMovementGroupId = activeMovementGroupId;
@@ -60,6 +80,7 @@ public sealed class JunctionRuntimeState
         ControllerStatus = controllerStatus;
         TransitionDeadlineAt = transitionDeadlineAt;
         UpdatedAt = updatedAt ?? DateTimeOffset.UtcNow;
+        PendingMovementGroupId = pendingMovementGroupId;
     }
 
     public JunctionConfiguration Configuration { get; }
@@ -72,4 +93,5 @@ public sealed class JunctionRuntimeState
     public ControllerStatus ControllerStatus { get; }
     public DateTimeOffset? TransitionDeadlineAt { get; }
     public DateTimeOffset UpdatedAt { get; }
+    public string? PendingMovementGroupId { get; }
 }

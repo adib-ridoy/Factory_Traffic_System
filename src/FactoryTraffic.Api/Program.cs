@@ -1,11 +1,16 @@
 using FactoryTraffic.Infrastructure.Persistence;
+using FactoryTraffic.Api.Services;
+using FactoryTraffic.Domain.State;
 using Microsoft.EntityFrameworkCore;
+using System.Text.Json.Serialization;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // Add services to the container.
 
-builder.Services.AddControllers();
+builder.Services.AddControllers()
+    .AddJsonOptions(options =>
+        options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();
 
@@ -14,6 +19,11 @@ var connectionString = builder.Configuration.GetConnectionString("FactoryTraffic
 
 builder.Services.AddDbContext<FactoryTrafficDbContext>(options =>
     options.UseNpgsql(connectionString));
+builder.Services.AddSingleton<JunctionStateMachine>();
+builder.Services.AddSingleton<JunctionRuntimeStore>();
+builder.Services.AddSingleton<IJunctionRuntimeStore>(services =>
+    services.GetRequiredService<JunctionRuntimeStore>());
+builder.Services.AddHostedService<JunctionTransitionWorker>();
 
 var app = builder.Build();
 
