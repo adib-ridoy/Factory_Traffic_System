@@ -1,3 +1,6 @@
+using FactoryTraffic.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
+
 var builder = WebApplication.CreateBuilder(args);
 
 // Add services to the container.
@@ -5,6 +8,12 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddControllers();
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();
+
+var connectionString = builder.Configuration.GetConnectionString("FactoryTraffic")
+    ?? throw new InvalidOperationException("The FactoryTraffic database connection string is not configured.");
+
+builder.Services.AddDbContext<FactoryTrafficDbContext>(options =>
+    options.UseNpgsql(connectionString));
 
 var app = builder.Build();
 
