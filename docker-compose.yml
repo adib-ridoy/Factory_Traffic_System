@@ -1,0 +1,67 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-factory_traffic}
+      POSTGRES_USER: ${POSTGRES_USER:-factorytraffic}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-factorytraffic_dev_password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\"",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+      dockerfile: src/FactoryTraffic.Api/Dockerfile
+      target: migrator
+    environment:
+      ConnectionStrings__FactoryTraffic: "Host=db;Port=5432;Database=${POSTGRES_DB:-factory_traffic};Username=${POSTGRES_USER:-factorytraffic};Password=${POSTGRES_PASSWORD:-factorytraffic_dev_password}"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    command:
+      [
+        "database",
+        "update",
+        "--project",
+        "src/FactoryTraffic.Infrastructure/FactoryTraffic.Infrastructure.csproj",
+        "--startup-project",
+        "src/FactoryTraffic.Api/FactoryTraffic.Api.csproj",
+      ]
+
+  api:
+    build:
+      context: .
+      dockerfile: src/FactoryTraffic.Api/Dockerfile
+      target: runtime
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_HTTP_PORTS: 8080
+      ConnectionStrings__FactoryTraffic: "Host=db;Port=5432;Database=${POSTGRES_DB:-factory_traffic};Username=${POSTGRES_USER:-factorytraffic};Password=${POSTGRES_PASSWORD:-factorytraffic_dev_password}"
+    ports:
+      - "127.0.0.1:5289:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    build:
+      context: frontend
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:5173:80"
+    depends_on:
+      api:
+        condition: service_started
+
+volumes:
+  postgres_data:

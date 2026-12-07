@@ -1,5 +1,9 @@
 # Factory Traffic Operator Console
 
+For a one-command setup that runs the database, API, and console without
+host-installed .NET or Node.js, use the
+[root Docker Compose instructions](../README.md#run-the-whole-project-with-docker).
+
 The React console monitors junction state and queues from `GET /api/junctions`.
 It polls every two seconds and provides telemetry, manual control, controller
 simulation, junction creation, and a concurrent stress test.

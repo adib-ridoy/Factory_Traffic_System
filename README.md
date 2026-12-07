@@ -6,58 +6,68 @@ React operator console. It models configured movement groups, vehicle queues,
 controller acknowledgements, and an immutable audit history. It is a simulation
 and development project, not certified industrial safety software.
 
-## Prerequisites
+## Run the whole project with Docker
 
-- .NET 10 SDK
-- Node.js and npm
-- PostgreSQL 16 or later
-- The `dotnet-ef` command-line tool compatible with EF Core 10
-
-If `dotnet-ef` is not installed, install the matching major version:
+Install and start Docker Desktop with Docker Compose v2. No .NET SDK, Node.js,
+npm, or PostgreSQL installation is needed on the host. From the repository
+root, run:
 
 ```powershell
-dotnet tool install --global dotnet-ef --version 10.0.15
+docker compose up
 ```
 
-## Configure and run locally
+Compose builds the API and frontend images, starts PostgreSQL, waits for the
+database health check, applies EF Core migrations, and then starts the API and
+operator console. Open:
 
-1. Start PostgreSQL and create a local development database (the examples use
-   `factory_traffic_dev`).
-2. Store the connection string in ASP.NET Core user-secrets; do not commit
-   credentials to appsettings files:
+- Operator console: <http://localhost:5173>
+- API: <http://localhost:5289>
+- OpenAPI document: <http://localhost:5289/openapi/v1.json>
 
-   ```powershell
-   dotnet user-secrets set "ConnectionStrings:FactoryTraffic" "Host=localhost;Database=factory_traffic_dev;Username=postgres;Password=<your-password>" --project src\FactoryTraffic.Api\FactoryTraffic.Api.csproj
-   $env:ASPNETCORE_ENVIRONMENT = "Development"
-   ```
+The database is stored in the `postgres_data` Docker volume and is preserved
+when containers stop. Stop the services with `Ctrl+C`, or run
+`docker compose down` from another terminal. To rebuild after source changes,
+use `docker compose up --build`.
 
-   Alternatively, set `ConnectionStrings__FactoryTraffic` in the process
-   environment. The API fails at startup if no connection string is configured.
-3. Apply the EF Core migrations from the repository root:
+The Compose file has development-only database credentials so a fresh local
+setup works without configuration. For a different local password, set
+`POSTGRES_PASSWORD` in the environment before the first start; the database
+and API use the same value:
 
-   ```powershell
-   dotnet ef database update --project src\FactoryTraffic.Infrastructure\FactoryTraffic.Infrastructure.csproj --startup-project src\FactoryTraffic.Api\FactoryTraffic.Api.csproj
-   ```
+```powershell
+$env:POSTGRES_PASSWORD = "choose-a-local-password"
+docker compose up
+```
 
-4. Start the API in a PowerShell terminal:
+Changing the password after the database volume has been initialized does not
+change the existing PostgreSQL user's password. Do not use the example
+credentials or this development Compose setup for a public or production
+deployment. To delete the database and all its persisted data, run
+`docker compose down --volumes`.
 
-   ```powershell
-   dotnet run --project src\FactoryTraffic.Api\FactoryTraffic.Api.csproj --launch-profile http
-   ```
+## Run without Docker (optional)
 
-   The API listens at `http://localhost:5289`. In Development, its OpenAPI
-   document is available at `/openapi/v1.json`.
-5. In another terminal, install frontend dependencies and start Vite:
+For local development without containers, install the .NET 10 SDK, Node.js/npm,
+PostgreSQL, and EF Core 10 `dotnet-ef`. Create a database and configure its
+connection string with user-secrets:
 
-   ```powershell
-   Set-Location frontend
-   npm.cmd ci
-   npm.cmd run dev
-   ```
+```powershell
+dotnet user-secrets set "ConnectionStrings:FactoryTraffic" "Host=localhost;Database=factory_traffic_dev;Username=postgres;Password=<your-password>" --project src\FactoryTraffic.Api\FactoryTraffic.Api.csproj
+$env:ASPNETCORE_ENVIRONMENT = "Development"
+dotnet ef database update --project src\FactoryTraffic.Infrastructure\FactoryTraffic.Infrastructure.csproj --startup-project src\FactoryTraffic.Api\FactoryTraffic.Api.csproj
+dotnet run --project src\FactoryTraffic.Api\FactoryTraffic.Api.csproj --launch-profile http
+```
 
-   Open the URL printed by Vite (normally `http://localhost:5173`). Requests
-   under `/api` are proxied to `http://localhost:5289`; set
-   `VITE_API_PROXY_TARGET` if the API uses another address.
+In another terminal, run the React/Vite development server:
+
+```powershell
+Set-Location frontend
+npm.cmd ci
+npm.cmd run dev
+```
+
+Vite normally serves the console at `http://localhost:5173` and proxies `/api`
+to `http://localhost:5289`. Set `VITE_API_PROXY_TARGET` to change the API URL.
 
 The console shows desired controller signals separately from confirmed actual
 signals. New junctions begin with a pending all-red controller command; use the
