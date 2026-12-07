@@ -112,6 +112,14 @@ public sealed class ControllerAckController(
                 detail: "The command was already acknowledged, superseded, or timed out.");
         }
 
+        if (responseType == ControllerResponseType.Acknowledged)
+        {
+            await runtimeStore.ReconcileDemandAsync(
+                junction.JunctionId,
+                DateTimeOffset.UtcNow,
+                cancellationToken);
+        }
+
         return Ok(new ControllerAckResponse(
             junction.JunctionId,
             commandId.Value,

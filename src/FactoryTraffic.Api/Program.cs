@@ -1,6 +1,7 @@
 using FactoryTraffic.Infrastructure.Persistence;
 using FactoryTraffic.Api.Services;
 using FactoryTraffic.Domain.State;
+using FactoryTraffic.Domain.Scheduling;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json.Serialization;
 
@@ -20,6 +21,7 @@ var connectionString = builder.Configuration.GetConnectionString("FactoryTraffic
 builder.Services.AddDbContextFactory<FactoryTrafficDbContext>(options =>
     options.UseNpgsql(connectionString));
 builder.Services.AddSingleton<JunctionStateMachine>();
+builder.Services.AddSingleton<MovementGroupScheduler>();
 builder.Services.AddSingleton<JunctionRuntimeStore>();
 builder.Services.AddSingleton<IJunctionRuntimeStore>(services =>
     services.GetRequiredService<JunctionRuntimeStore>());

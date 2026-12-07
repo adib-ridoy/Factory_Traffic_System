@@ -3,6 +3,7 @@ using System.Text.Json;
 using FactoryTraffic.Domain.Commands;
 using FactoryTraffic.Domain.Configuration;
 using FactoryTraffic.Domain.Enums;
+using FactoryTraffic.Domain.Scheduling;
 using FactoryTraffic.Domain.State;
 using FactoryTraffic.Infrastructure.Persistence;
 using FactoryTraffic.Infrastructure.Persistence.Entities;
@@ -14,9 +15,10 @@ namespace FactoryTraffic.Api.Services;
 public sealed class JunctionRuntimeStore(
     IDbContextFactory<FactoryTrafficDbContext> contextFactory,
     JunctionStateMachine stateMachine,
+    MovementGroupScheduler movementGroupScheduler,
     ILogger<JunctionRuntimeStore> logger) : IJunctionRuntimeStore
 {
-    private static readonly TimeSpan ControllerAcknowledgementTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ControllerAcknowledgementTimeout = TimeSpan.FromSeconds(30);
 
     private readonly ConcurrentDictionary<string, JunctionRuntimeState> _states =
         new(StringComparer.OrdinalIgnoreCase);
@@ -168,7 +170,7 @@ public sealed class JunctionRuntimeStore(
 
         foreach (var junctionId in _states.Keys)
         {
-            await ReconcileEmergencyAsync(
+            await ReconcileDemandAsync(
                 junctionId,
                 DateTimeOffset.UtcNow,
                 cancellationToken);
@@ -703,7 +705,7 @@ public sealed class JunctionRuntimeStore(
         return expiredCount;
     }
 
-    public async Task<JunctionRuntimeState> ReconcileEmergencyAsync(
+    public async Task<JunctionRuntimeState> ReconcileDemandAsync(
         string junctionId,
         DateTimeOffset now,
         CancellationToken cancellationToken)
@@ -734,27 +736,19 @@ public sealed class JunctionRuntimeStore(
                 .ThenBy(queue => queue.Direction)
                 .FirstOrDefaultAsync(cancellationToken);
 
-            JunctionRuntimeState updated;
-            string auditType;
-            if (emergencyQueue is null)
+            var updated = current;
+            string? auditType = null;
+            string? auditDirection = null;
+            int? auditQueueCount = null;
+            if (emergencyQueue is not null)
             {
-                if (current.Mode != JunctionMode.Emergency)
-                {
-                    await transaction.CommitAsync(cancellationToken);
-                    return current;
-                }
-
-                updated = stateMachine.EndEmergency(current, now);
-                auditType = "EMERGENCY_CLEARED";
-            }
-            else
-            {
-                var movementGroup = configuration.MovementGroups
-                    .Where(group => group.Directions.Any(direction =>
-                        string.Equals(direction, emergencyQueue.Direction, StringComparison.OrdinalIgnoreCase)))
+                var matchingGroups = configuration.MovementGroups
+                    .Where(group => group.Directions.Contains(
+                        emergencyQueue.Direction,
+                        StringComparer.OrdinalIgnoreCase))
                     .OrderBy(group => group.Id, StringComparer.OrdinalIgnoreCase)
-                    .FirstOrDefault();
-                if (movementGroup is null)
+                    .ToArray();
+                if (matchingGroups.Length == 0)
                 {
                     dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
                         junctionId,
@@ -770,15 +764,57 @@ public sealed class JunctionRuntimeStore(
 
                 if (current.Mode == JunctionMode.Degraded ||
                     (current.Mode == JunctionMode.Emergency &&
-                     (current.ActiveMovementGroupId == movementGroup.Id ||
-                      current.PendingMovementGroupId == movementGroup.Id)))
+                     (current.ActiveMovementGroupId == matchingGroups[0].Id ||
+                      current.PendingMovementGroupId == matchingGroups[0].Id)))
                 {
                     await transaction.CommitAsync(cancellationToken);
                     return current;
                 }
 
-                updated = stateMachine.RequestEmergencyMovementGroup(current, movementGroup.Id, now);
+                updated = stateMachine.RequestEmergencyMovementGroup(
+                    current,
+                    matchingGroups[0].Id,
+                    now);
                 auditType = "EMERGENCY_OVERRIDE";
+                auditDirection = emergencyQueue.Direction;
+                auditQueueCount = emergencyQueue.QueueCount;
+            }
+            else if (current.Mode == JunctionMode.Emergency)
+            {
+                updated = stateMachine.EndEmergency(current, now);
+                auditType = "EMERGENCY_CLEARED";
+            }
+
+            if (updated.Mode == JunctionMode.Automatic)
+            {
+                var movementGroupId = await SelectNextMovementGroupAsync(
+                    dbContext,
+                    configuration,
+                    junctionId,
+                    now,
+                    cancellationToken);
+                if (movementGroupId is not null &&
+                    !string.Equals(
+                        movementGroupId,
+                        updated.ActiveMovementGroupId,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(
+                        movementGroupId,
+                        updated.PendingMovementGroupId,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    updated = stateMachine.RequestScheduledMovementGroup(
+                        updated,
+                        movementGroupId,
+                        now);
+                    auditType = "AUTOMATIC_SCHEDULE";
+                }
+            }
+
+            if (ReferenceEquals(updated, current))
+            {
+                await transaction.CommitAsync(cancellationToken);
+                return current;
             }
 
             updated = await PrepareControllerCommandAsync(
@@ -801,13 +837,13 @@ public sealed class JunctionRuntimeStore(
 
             dbContext.AuditEntries.Add(JunctionRuntimePersistenceMapper.CreateAuditEntry(
                 junctionId,
-                auditType,
-                emergencyQueue?.Direction,
+                auditType ?? "STATE_CHANGED",
+                auditDirection,
                 ToAuditMode(updated.Mode),
                 new
                 {
-                    direction = emergencyQueue?.Direction,
-                    queueCount = emergencyQueue?.QueueCount,
+                    direction = auditDirection,
+                    queueCount = auditQueueCount,
                     movementGroupId = updated.PendingMovementGroupId ?? updated.ActiveMovementGroupId
                 },
                 now));
@@ -822,6 +858,80 @@ public sealed class JunctionRuntimeStore(
             junctionLock.Release();
         }
     }
+
+    private async Task<string?> SelectNextMovementGroupAsync(
+        FactoryTrafficDbContext dbContext,
+        JunctionConfiguration configuration,
+        string junctionId,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        var queues = await dbContext.Queues
+            .AsNoTracking()
+            .Where(queue => queue.JunctionId == junctionId && queue.QueueCount > 0)
+            .ToListAsync(cancellationToken);
+        var queuesByGroup = configuration.MovementGroups.ToDictionary(
+            group => group.Id,
+            _ => new List<QueueState>(),
+            StringComparer.OrdinalIgnoreCase);
+
+        foreach (var queue in queues)
+        {
+            var matchingGroups = configuration.MovementGroups
+                .Where(group => group.Directions.Contains(
+                    queue.Direction,
+                    StringComparer.OrdinalIgnoreCase))
+                .ToArray();
+            if (matchingGroups.Length != 1)
+            {
+                if (matchingGroups.Length > 1)
+                {
+                    logger.LogWarning(
+                        "Cannot automatically schedule queue for direction {Direction} at junction {JunctionId}: it belongs to multiple movement groups.",
+                        queue.Direction,
+                        junctionId);
+                }
+
+                continue;
+            }
+
+            queuesByGroup[matchingGroups[0].Id].Add(queue);
+        }
+
+        var demands = queuesByGroup
+            .Where(entry => entry.Value.Count > 0)
+            .Select(entry =>
+            {
+                var groupQueues = entry.Value;
+                var highestPriorityVehicleType = groupQueues
+                    .Select(queue => Enum.Parse<VehicleType>(queue.VehicleType, ignoreCase: true))
+                    .OrderByDescending(GetPriorityPoints)
+                    .First();
+                var vehicleCount = checked((int)groupQueues.Sum(queue => (long)queue.QueueCount));
+                var oldestWaitingSince = groupQueues
+                    .Select(queue => queue.OldestVehicleWaitingSince ?? queue.UpdatedAt)
+                    .Min();
+
+                return new MovementGroupDemand(
+                    entry.Key,
+                    vehicleCount,
+                    highestPriorityVehicleType,
+                    oldestWaitingSince);
+            })
+            .ToArray();
+
+        return movementGroupScheduler.SelectNextMovementGroup(configuration, demands, now);
+    }
+
+    private static int GetPriorityPoints(VehicleType vehicleType) =>
+        vehicleType switch
+        {
+            VehicleType.Emergency => 1000,
+            VehicleType.Truck => 100,
+            VehicleType.Forklift => 50,
+            VehicleType.EmployeeVehicle => 0,
+            _ => throw new ArgumentOutOfRangeException(nameof(vehicleType))
+        };
 
     public async Task<int> AdvanceDueTransitionsAsync(
         DateTimeOffset now,

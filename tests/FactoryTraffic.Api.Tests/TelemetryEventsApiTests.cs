@@ -108,6 +108,121 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task InitialControllerCommandCanBeAcknowledgedAfterFiveSeconds()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+
+        using var scope = _factory.Services.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<FactoryTrafficDbContext>();
+        var command = await dbContext.ControllerCommands
+            .SingleAsync(item => item.JunctionId == _junctionId);
+        var runtimeStore = _factory.Services.GetRequiredService<IJunctionRuntimeStore>();
+
+        var accepted = await runtimeStore.ReportControllerResponseAsync(
+            _junctionId!,
+            command.Id,
+            FactoryTraffic.Domain.Enums.ControllerResponseType.Acknowledged,
+            SignalPlan.AllRed(runtimeStore.Find(_junctionId!)!.Configuration.Directions),
+            command.IssuedAt.AddSeconds(10),
+            CancellationToken.None);
+
+        Assert.True(accepted);
+        Assert.Equal(
+            FactoryTraffic.Domain.Enums.ControllerStatus.Online,
+            runtimeStore.Find(_junctionId!)!.ControllerStatus);
+    }
+
+    [Fact]
+    public async Task AutomaticQueueDemandSchedulesMovementAndEmptyQueueDoesNotDegradeJunction()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+
+        using var arrival = await _client.PostAsJsonAsync(
+            "/api/telemetry/events",
+            CreateEventPayload(
+                $"auto-arrival-{_junctionId}",
+                1,
+                vehicleId: "auto-scheduled-vehicle"));
+        Assert.Equal(HttpStatusCode.OK, arrival.StatusCode);
+
+        var runtimeStore = _factory.Services.GetRequiredService<IJunctionRuntimeStore>();
+        var waitingState = runtimeStore.Find(_junctionId!);
+        Assert.NotNull(waitingState);
+        Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Automatic, waitingState.Mode);
+        Assert.Equal(FactoryTraffic.Domain.Enums.SignalPhase.AllRed, waitingState.CurrentPhase);
+        Assert.Equal("north-south", waitingState.PendingMovementGroupId);
+        Assert.Equal(FactoryTraffic.Domain.Enums.ControllerStatus.Pending, waitingState.ControllerStatus);
+        Assert.Null(waitingState.TransitionDeadlineAt);
+        Assert.NotNull(waitingState.PendingControllerCommandId);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var dbContext = scope.ServiceProvider.GetRequiredService<FactoryTrafficDbContext>();
+            var oldestWaitingSince = await dbContext.Queues
+                .Where(queue =>
+                    queue.JunctionId == _junctionId &&
+                    queue.Direction == "north" &&
+                    queue.VehicleType == "Truck")
+                .Select(queue => queue.OldestVehicleWaitingSince)
+                .SingleAsync();
+            Assert.NotNull(oldestWaitingSince);
+        }
+
+        using var initialAck = await _client.PostAsJsonAsync(
+            "/api/controller/ack",
+            new { junctionId = _junctionId, status = "ACK" });
+        Assert.Equal(HttpStatusCode.OK, initialAck.StatusCode);
+        var acknowledgedAllRedState = runtimeStore.Find(_junctionId!);
+        Assert.NotNull(acknowledgedAllRedState);
+        Assert.Equal(FactoryTraffic.Domain.Enums.ControllerStatus.Online, acknowledgedAllRedState.ControllerStatus);
+        Assert.NotNull(acknowledgedAllRedState.TransitionDeadlineAt);
+
+        await Task.Delay(TimeSpan.FromSeconds(2.1));
+        await runtimeStore.AdvanceDueTransitionsAsync(
+            DateTimeOffset.UtcNow,
+            CancellationToken.None);
+        var greenState = runtimeStore.Find(_junctionId!);
+        Assert.NotNull(greenState);
+        Assert.Equal(FactoryTraffic.Domain.Enums.SignalPhase.Green, greenState.CurrentPhase);
+        Assert.Equal("north-south", greenState.ActiveMovementGroupId);
+        Assert.NotNull(greenState.PendingControllerCommandId);
+
+        using var greenAck = await _client.PostAsJsonAsync(
+            "/api/controller/ack",
+            new { junctionId = _junctionId, status = "ACK" });
+        Assert.Equal(HttpStatusCode.OK, greenAck.StatusCode);
+
+        using var clearance = await _client.PostAsJsonAsync(
+            "/api/telemetry/events",
+            CreateEventPayload(
+                $"auto-clearance-{_junctionId}",
+                2,
+                eventType: "VEHICLE_CLEARED",
+                vehicleId: "auto-scheduled-vehicle"));
+        Assert.Equal(HttpStatusCode.OK, clearance.StatusCode);
+
+        var clearedState = runtimeStore.Find(_junctionId!);
+        Assert.NotNull(clearedState);
+        Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Automatic, clearedState.Mode);
+        Assert.Equal(FactoryTraffic.Domain.Enums.ControllerStatus.Online, clearedState.ControllerStatus);
+        Assert.True(clearedState.ActualSignals.IsKnown);
+        Assert.Equal(0, await ReadQueueCountAsync());
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var dbContext = scope.ServiceProvider.GetRequiredService<FactoryTrafficDbContext>();
+            var oldestWaitingSince = await dbContext.Queues
+                .Where(queue =>
+                    queue.JunctionId == _junctionId &&
+                    queue.Direction == "north" &&
+                    queue.VehicleType == "Truck")
+                .Select(queue => queue.OldestVehicleWaitingSince)
+                .SingleAsync();
+            Assert.Null(oldestWaitingSince);
+        }
+    }
+
+    [Fact]
     public async Task RepeatedEventIdIsIdempotentAndCannotChangeItsPayload()
     {
         await StartApiAsync();
@@ -407,7 +522,7 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
             CancellationToken.None);
         Assert.NotNull(commandId);
         var expired = await runtimeStore.ExpirePendingControllerCommandsAsync(
-            DateTimeOffset.UtcNow.AddSeconds(6),
+            DateTimeOffset.UtcNow.AddSeconds(31),
             CancellationToken.None);
 
         Assert.True(expired >= 1);
@@ -494,7 +609,7 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
             300);
 
         var runtimeStore = _factory.Services.GetRequiredService<IJunctionRuntimeStore>();
-        await runtimeStore.ReconcileEmergencyAsync(
+        await runtimeStore.ReconcileDemandAsync(
             _junctionId!,
             DateTimeOffset.UtcNow.AddSeconds(1),
             CancellationToken.None);

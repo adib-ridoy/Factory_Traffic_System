@@ -193,17 +193,29 @@ public sealed class TelemetryIngestionService(
         var queueDelta = canonicalEvent.EventType == TelemetryEventType.VehicleArrived ? 1 : -1;
         await dbContext.Database.ExecuteSqlInterpolatedAsync(
             $"""
-            INSERT INTO "Queues" ("JunctionId", "Direction", "VehicleType", "QueueCount", "UpdatedAt")
+            INSERT INTO "Queues" (
+                "JunctionId",
+                "Direction",
+                "VehicleType",
+                "QueueCount",
+                "UpdatedAt",
+                "OldestVehicleWaitingSince")
             VALUES (
                 {canonicalEvent.JunctionId},
                 {canonicalEvent.Direction},
                 {canonicalEvent.VehicleType.ToString()},
                 GREATEST({queueDelta}, 0),
-                {receivedAt})
+                {receivedAt},
+                CASE WHEN {queueDelta} > 0 THEN {receivedAt} ELSE NULL END)
             ON CONFLICT ("JunctionId", "Direction", "VehicleType")
             DO UPDATE SET
                 "QueueCount" = GREATEST("Queues"."QueueCount" + {queueDelta}, 0),
-                "UpdatedAt" = {receivedAt}
+                "UpdatedAt" = {receivedAt},
+                "OldestVehicleWaitingSince" = CASE
+                    WHEN GREATEST("Queues"."QueueCount" + {queueDelta}, 0) = 0 THEN NULL
+                    WHEN "Queues"."QueueCount" = 0 AND {queueDelta} > 0 THEN {receivedAt}
+                    ELSE "Queues"."OldestVehicleWaitingSince"
+                END
             """,
             cancellationToken);
 
@@ -256,13 +268,10 @@ public sealed class TelemetryIngestionService(
 
         var queueCount = await GetQueueCountAsync(canonicalEvent, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        if (canonicalEvent.VehicleType == VehicleType.Emergency)
-        {
-            await runtimeStore.ReconcileEmergencyAsync(
-                canonicalEvent.JunctionId,
-                receivedAt,
-                cancellationToken);
-        }
+        await runtimeStore.ReconcileDemandAsync(
+            canonicalEvent.JunctionId,
+            receivedAt,
+            cancellationToken);
 
         return new TelemetryIngestionResult(TelemetryIngestionStatus.Accepted, queueCount, receivedAt);
 

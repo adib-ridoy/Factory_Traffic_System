@@ -39,7 +39,13 @@ public sealed class DelayedControllerAckWorker(
                     "Ignored stale delayed controller ACK {CommandId} for junction {JunctionId}.",
                     delayedAck.CommandId,
                     delayedAck.JunctionId);
+                continue;
             }
+
+            await runtimeStore.ReconcileDemandAsync(
+                delayedAck.JunctionId,
+                DateTimeOffset.UtcNow,
+                stoppingToken);
         }
     }
 

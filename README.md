@@ -149,7 +149,10 @@ EmployeeVehicle=0. Emergency demand preempts non-emergency demand while still
 respecting clearance. At 60 seconds, starvation protection ranks a waiting
 non-emergency group above non-starved non-emergency groups. Ties are resolved
 by oldest waiting vehicle, then configured direction order, then configured
-movement-group order. See [CONTROL_POLICY.md](./CONTROL_POLICY.md) for manual
+movement-group order. Accepted arrival and clearance telemetry triggers this
+scheduler in automatic mode; clearing the last queue does not degrade the
+junction. Each newly requested controller plan allows 30 seconds for an ACK in
+the local simulator. See [CONTROL_POLICY.md](./CONTROL_POLICY.md) for manual
 override, emergency arbitration, and controller-failure behavior.
 
 ## Crash recovery

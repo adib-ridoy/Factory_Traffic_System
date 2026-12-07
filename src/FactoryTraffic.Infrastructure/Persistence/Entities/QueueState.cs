@@ -8,6 +8,7 @@ public sealed class QueueState
     public string VehicleType { get; set; } = string.Empty;
     public int QueueCount { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
+    public DateTimeOffset? OldestVehicleWaitingSince { get; set; }
 
     public Junction Junction { get; set; } = null!;
 }

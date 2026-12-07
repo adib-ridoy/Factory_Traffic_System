@@ -79,6 +79,10 @@ public sealed class JunctionCommandsController(IJunctionRuntimeStore runtimeStor
                 command,
                 DateTimeOffset.UtcNow,
                 cancellationToken);
+            state = await runtimeStore.ReconcileDemandAsync(
+                junctionId,
+                DateTimeOffset.UtcNow,
+                cancellationToken);
             return Ok(ToResponse(state));
         }
         catch (KeyNotFoundException)

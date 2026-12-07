@@ -228,6 +228,9 @@ namespace FactoryTraffic.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("character varying(100)");
 
+                    b.Property<DateTimeOffset?>("OldestVehicleWaitingSince")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<int>("QueueCount")
                         .HasColumnType("integer");
 

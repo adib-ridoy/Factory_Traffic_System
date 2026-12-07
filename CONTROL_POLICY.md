@@ -26,8 +26,10 @@
 ## Controller simulation and failures
 
 - A new desired signal plan creates a pending controller command with a
-  five-second acknowledgement deadline. The transition timer starts only after
-  the desired signals are acknowledged.
+  30-second acknowledgement deadline. The transition timer starts only after
+  the desired signals are acknowledged. The longer window allows an operator
+  to respond in the local controller simulator; a timeout still enters the
+  degraded fail-safe state.
 - `POST /api/controller/ack` accepts `ACK`, `NACK`, `OFFLINE`, and
   `DELAYED_ACK`. An ACK without `actualSignals` simulates the controller
   applying the desired plan; supplied signals simulate observed actual state.
@@ -37,3 +39,18 @@
   was applied. A reported divergent signal plan remains recorded as observed.
 - A delayed ACK is scheduled by a background worker, defaults to three seconds,
   and is ignored if the command has since been superseded or timed out.
+
+## Automatic queue scheduling
+
+- Accepted vehicle arrivals and clearances trigger scheduling in automatic
+  mode. The scheduler uses queue count, vehicle priority, oldest waiting time,
+  and the documented deterministic tie-breakers.
+- The controller must first confirm the initial all-red plan. Queued movement
+  then waits through the two-second all-red clearance and receives a new
+  controller command for green; every subsequent movement change still goes
+  through the five-second yellow and two-second all-red clearances.
+- A queue becoming empty does not degrade a junction. With no eligible demand,
+  the junction remains in its current confirmed state until new demand arrives.
+- Telemetry currently identifies only a direction. Automatic scheduling skips
+  a queued direction if its configuration maps that direction to multiple
+  movement groups, because the event does not identify which movement it needs.

@@ -42,7 +42,7 @@ public interface IJunctionRuntimeStore
     Task<int> ExpirePendingControllerCommandsAsync(
         DateTimeOffset now,
         CancellationToken cancellationToken);
-    Task<JunctionRuntimeState> ReconcileEmergencyAsync(
+    Task<JunctionRuntimeState> ReconcileDemandAsync(
         string junctionId,
         DateTimeOffset now,
         CancellationToken cancellationToken);
