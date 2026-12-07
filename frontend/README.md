@@ -6,34 +6,39 @@ simulation, junction creation, and a concurrent stress test.
 
 ## Run locally
 
-1. Start PostgreSQL and the API from the repository root:
+Prepare PostgreSQL, configure the API connection string, apply migrations, and
+start the API using the steps in the [root README](../README.md#configure-and-run-locally).
+Then, from `frontend`, install dependencies and start Vite:
 
-   ```powershell
-   dotnet run --project src\FactoryTraffic.Api\FactoryTraffic.Api.csproj --launch-profile http
-   ```
+```powershell
+npm.cmd ci
+npm.cmd run dev
+```
 
-   The API listens at `http://localhost:5289`.
+Open the local URL printed by Vite (normally `http://localhost:5173`). Its
+`/api` proxy forwards requests to `http://localhost:5289`, so browser CORS
+configuration is not required.
 
-2. In `frontend`, install dependencies if needed and start Vite:
-
-   ```powershell
-   npm install
-   npm run dev
-   ```
-
-   Open the local URL printed by Vite. Its `/api` proxy forwards requests to
-   `http://localhost:5289`, so browser CORS configuration is not required.
-
-3. If the API uses a different address, set `VITE_API_PROXY_TARGET` before
-   starting Vite.
+If the API uses a different address, set `VITE_API_PROXY_TARGET` before starting
+Vite.
 
 ## Verify
 
 ```powershell
-npm run build
-npm run lint
+npm.cmd run build
+npm.cmd run lint
 ```
 
 The dashboard displays desired signals separately from controller-confirmed
 actual signals. A newly created junction starts with an unconfirmed all-red
 controller command; submit a controller `ACK` from the console to confirm it.
+
+Select a junction to inspect its queues, mode, and signals. Use the telemetry
+controls to record arrivals and clearances, the command controls to request a
+manual movement or return to automatic mode, and the controller controls to
+simulate ACK/NACK/OFFLINE responses. Junction creation is available from the
+console. The **Concurrent Stress Test** sends a rapid batch of mixed events;
+watch the selected junction refresh to see the resulting state.
+
+The [API HTTP examples](../src/FactoryTraffic.Api/FactoryTraffic.http) provide
+request bodies for the same key API flows.

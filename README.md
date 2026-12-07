@@ -1,9 +1,181 @@
 # Factory Traffic System
 
-Factory Traffic System is an ASP.NET Core API backed by PostgreSQL. It models
-junction phases, signal plans, queues, controller acknowledgements, and an
-immutable audit history. Junction configuration and runtime phase information,
-including transition deadlines, are persisted across application restarts.
+Factory Traffic System is a junction traffic-control prototype with an
+ASP.NET Core API, PostgreSQL persistence, a domain safety state machine, and a
+React operator console. It models configured movement groups, vehicle queues,
+controller acknowledgements, and an immutable audit history. It is a simulation
+and development project, not certified industrial safety software.
+
+## Prerequisites
+
+- .NET 10 SDK
+- Node.js and npm
+- PostgreSQL 16 or later
+- The `dotnet-ef` command-line tool compatible with EF Core 10
+
+If `dotnet-ef` is not installed, install the matching major version:
+
+```powershell
+dotnet tool install --global dotnet-ef --version 10.0.15
+```
+
+## Configure and run locally
+
+1. Start PostgreSQL and create a local development database (the examples use
+   `factory_traffic_dev`).
+2. Store the connection string in ASP.NET Core user-secrets; do not commit
+   credentials to appsettings files:
+
+   ```powershell
+   dotnet user-secrets set "ConnectionStrings:FactoryTraffic" "Host=localhost;Database=factory_traffic_dev;Username=postgres;Password=<your-password>" --project src\FactoryTraffic.Api\FactoryTraffic.Api.csproj
+   $env:ASPNETCORE_ENVIRONMENT = "Development"
+   ```
+
+   Alternatively, set `ConnectionStrings__FactoryTraffic` in the process
+   environment. The API fails at startup if no connection string is configured.
+3. Apply the EF Core migrations from the repository root:
+
+   ```powershell
+   dotnet ef database update --project src\FactoryTraffic.Infrastructure\FactoryTraffic.Infrastructure.csproj --startup-project src\FactoryTraffic.Api\FactoryTraffic.Api.csproj
+   ```
+
+4. Start the API in a PowerShell terminal:
+
+   ```powershell
+   dotnet run --project src\FactoryTraffic.Api\FactoryTraffic.Api.csproj --launch-profile http
+   ```
+
+   The API listens at `http://localhost:5289`. In Development, its OpenAPI
+   document is available at `/openapi/v1.json`.
+5. In another terminal, install frontend dependencies and start Vite:
+
+   ```powershell
+   Set-Location frontend
+   npm.cmd ci
+   npm.cmd run dev
+   ```
+
+   Open the URL printed by Vite (normally `http://localhost:5173`). Requests
+   under `/api` are proxied to `http://localhost:5289`; set
+   `VITE_API_PROXY_TARGET` if the API uses another address.
+
+The console shows desired controller signals separately from confirmed actual
+signals. New junctions begin with a pending all-red controller command; use the
+controller simulator to acknowledge it before expecting confirmed actual
+signals.
+
+## Architecture
+
+- `src/FactoryTraffic.Domain` contains junction configuration, queue demand,
+  scheduling, commands, and the safety state machine.
+- `src/FactoryTraffic.Infrastructure` contains EF Core persistence and
+  PostgreSQL migrations.
+- `src/FactoryTraffic.Api` contains MVC endpoints, runtime coordination,
+  background workers, and controller simulation.
+- `frontend` contains the React/Vite operator console.
+- `tests/FactoryTraffic.Domain.Tests` covers domain rules and
+  `tests/FactoryTraffic.Api.Tests` covers API and persistence behavior.
+
+### Concurrency
+
+Within an API process, state changes are serialized by a per-junction lock. For
+cross-process writes, PostgreSQL transactions acquire a row-level lock on the
+junction state. Queue changes, event/sequence checks, state changes, and related
+audit entries are committed atomically. See [CONCURRENCY.md](./CONCURRENCY.md)
+for transaction details and the important multi-instance runtime-cache
+limitation: use a single API instance unless that cache is replaced or
+synchronized.
+
+## Scheduling and safety state machine
+
+Clients submit commands such as `MANUAL_GREEN_REQUEST`; they cannot set raw
+signal colors. Each movement-group change follows the controller-confirmed
+sequence **GREEN → YELLOW (5 seconds) → ALL_RED (2 seconds) → GREEN**. The
+background transition worker advances persisted deadlines; HTTP handlers do
+not sleep or skip clearance. Conflicting movement groups cannot be green
+together.
+
+Eligible groups are scored as:
+
+```text
+10 × queueCount + priorityPoints + floor(waitSeconds / 5) + starvationBonus
+```
+
+Priority points are Emergency=1000, Truck=100, Forklift=50, and
+EmployeeVehicle=0. Emergency demand preempts non-emergency demand while still
+respecting clearance. At 60 seconds, starvation protection ranks a waiting
+non-emergency group above non-starved non-emergency groups. Ties are resolved
+by oldest waiting vehicle, then configured direction order, then configured
+movement-group order. See [CONTROL_POLICY.md](./CONTROL_POLICY.md) for manual
+override, emergency arbitration, and controller-failure behavior.
+
+## Crash recovery
+
+Persisted phase and deadline data are not treated as proof of the controller's
+current signals after a restart. Recovery requests all-red, marks actual signals
+unknown, waits for controller confirmation, and then completes a fresh
+two-second all-red clearance before commanding a movement. See the
+[restart recovery protocol](./README.md#restart-recovery).
+
+## API examples
+
+The [HTTP request collection](./src/FactoryTraffic.Api/FactoryTraffic.http)
+contains examples for junction creation and state, telemetry arrival/clearance,
+duplicate and stale events, manual/automatic commands, controller responses,
+and filtered audit history. The primary UI flow is also available in the
+[operator console](./frontend/README.md).
+
+## Verify the project
+
+Run these commands from the repository root (the API tests use the configured
+local PostgreSQL connection):
+
+```powershell
+dotnet test FactoryTrafficSystem.slnx
+dotnet build FactoryTrafficSystem.slnx --no-restore
+Push-Location frontend
+npm.cmd run build
+npm.cmd run lint
+Pop-Location
+```
+
+To confirm migrations are applied, run the `dotnet ef database update` command
+above. The API tests exercise persisted telemetry, junction commands,
+controller acknowledgements, history, dashboard data, recovery, and concurrent
+updates. The frontend build and lint validate the console; run the API and Vite
+steps above to manually verify dashboard loading and operator flows.
+
+## Assumptions, status, and next steps
+
+Current assumptions and limitations:
+
+- The controller is simulated by `POST /api/controller/ack`; no physical PLC,
+  sensor, or controller adapter is included.
+- The project assumes configured directions and movement groups accurately
+  describe the junction's conflict rules.
+- One API instance is recommended. Database writes serialize across instances,
+  but the in-memory runtime cache is not synchronized for cross-instance reads
+  or newly registered junctions.
+- Authentication/authorization, production deployment hardening, and
+  independent safety certification are not implemented.
+- The operator console has build/lint verification and API integration tests;
+  it does not yet have a dedicated automated browser end-to-end suite.
+
+Implemented: domain scheduling and safety transitions, telemetry ingestion,
+PostgreSQL persistence and audit history, controller simulation, restart
+recovery, concurrency protection, and the React operator console.
+
+Recommended next steps before any real-world deployment: integrate and validate
+a hardware controller adapter, synchronize runtime state for multi-instance
+operation if needed, add authentication and authorization, add browser
+end-to-end coverage, and perform a formal safety and operational review.
+
+## AI and tool usage
+
+AI assistance (Copilot SDK in VS Code) was used to implement and document this
+project and to help run builds, tests, and local UI checks. Verification
+commands are listed above; review generated changes and repeat these checks
+before deployment. No real controller or industrial hardware was exercised.
 
 ## Restart recovery
 
@@ -41,10 +213,3 @@ before advancing the state machine.
 See [CONTROL_POLICY.md](./CONTROL_POLICY.md) for controller and arbitration
 policies, and [CONCURRENCY.md](./CONCURRENCY.md) for database concurrency
 behavior and multi-instance limitations.
-
-## Operator console
-
-The React console provides live junction monitoring, queue telemetry, operator
-commands, controller simulation, junction configuration, and a concurrent
-stress test. See [frontend/README.md](./frontend/README.md) for local run and
-verification instructions.
