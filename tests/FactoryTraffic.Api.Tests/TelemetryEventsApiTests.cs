@@ -57,6 +57,57 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task OperatorDashboardListsConfiguredJunctionsAndQueues()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+
+        using var telemetryResponse = await _client.PostAsJsonAsync(
+            "/api/telemetry/events",
+            CreateEventPayload(
+                $"dashboard-arrival-{_junctionId}",
+                1,
+                direction: "east",
+                vehicleType: "TRUCK"));
+        Assert.Equal(HttpStatusCode.OK, telemetryResponse.StatusCode);
+
+        using var dashboardResponse = await _client.GetAsync("/api/junctions");
+        Assert.Equal(HttpStatusCode.OK, dashboardResponse.StatusCode);
+        var junctions = await dashboardResponse.Content
+            .ReadFromJsonAsync<JunctionDashboardResponse[]>(ApiJsonOptions);
+        Assert.NotNull(junctions);
+        var junction = Assert.Single(junctions, item => item.JunctionId == _junctionId);
+        Assert.Equal(_junctionId, junction.JunctionId);
+        Assert.Equal("Telemetry API Test Junction", junction.Name);
+        Assert.Contains("north", junction.Directions);
+        Assert.Contains(junction.MovementGroups, group => group.Id == "north-south");
+        Assert.Equal(FactoryTraffic.Domain.Enums.ControllerStatus.Pending, junction.ControllerStatus);
+        Assert.Null(junction.ActualSignals);
+
+        var queue = Assert.Single(junction.Queues);
+        Assert.Equal("east", queue.Direction);
+        Assert.Equal(1, queue.QueueCount);
+    }
+
+    [Fact]
+    public async Task NewJunctionStartsWithAnUnconfirmedAllRedControllerCommand()
+    {
+        await StartApiAsync();
+        await CreateJunctionAsync();
+
+        using var stateResponse = await _client.GetAsync($"/api/junctions/{_junctionId}");
+        Assert.Equal(HttpStatusCode.OK, stateResponse.StatusCode);
+        var state = await stateResponse.Content.ReadFromJsonAsync<JunctionRuntimeResponse>(ApiJsonOptions);
+
+        Assert.NotNull(state);
+        Assert.Equal(FactoryTraffic.Domain.Enums.ControllerStatus.Pending, state.ControllerStatus);
+        Assert.Null(state.ActualSignals);
+        Assert.All(state.DesiredSignals.Values, signal =>
+            Assert.Equal(FactoryTraffic.Domain.Enums.SignalColor.Red, signal));
+        Assert.NotNull(state.PendingControllerCommandId);
+    }
+
+    [Fact]
     public async Task RepeatedEventIdIsIdempotentAndCannotChangeItsPayload()
     {
         await StartApiAsync();
@@ -196,7 +247,7 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
             operations.Add(eventClient.PostAsJsonAsync(
                 "/api/telemetry/events",
                 CreateEventPayload(
-                    $"concurrent-arrival-{index}",
+                    $"concurrent-arrival-{_junctionId}-{index}",
                     1,
                     vehicleId: $"concurrent-vehicle-{index}")));
             operations.Add(commandClient.PostAsJsonAsync(
@@ -351,11 +402,25 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, commandResponse.StatusCode);
 
         var runtimeStore = _factory.Services.GetRequiredService<IJunctionRuntimeStore>();
+        var commandId = await runtimeStore.GetPendingControllerCommandIdAsync(
+            _junctionId!,
+            CancellationToken.None);
+        Assert.NotNull(commandId);
         var expired = await runtimeStore.ExpirePendingControllerCommandsAsync(
             DateTimeOffset.UtcNow.AddSeconds(6),
             CancellationToken.None);
 
-        Assert.Equal(1, expired);
+        Assert.True(expired >= 1);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var dbContext = scope.ServiceProvider.GetRequiredService<FactoryTrafficDbContext>();
+            var commandStatus = await dbContext.ControllerCommands
+                .Where(command => command.Id == commandId)
+                .Select(command => command.Status)
+                .SingleAsync();
+            Assert.Equal("TIMED_OUT", commandStatus);
+        }
+
         var state = runtimeStore.Find(_junctionId!);
         Assert.NotNull(state);
         Assert.Equal(FactoryTraffic.Domain.Enums.JunctionMode.Degraded, state.Mode);
@@ -390,11 +455,19 @@ public sealed class TelemetryEventsApiTests : IAsyncLifetime
 
         Assert.False(accepted);
         Assert.False(runtimeStore.Find(_junctionId!)!.ActualSignals.IsKnown);
-        Assert.Equal(
-            1,
-            await runtimeStore.ExpirePendingControllerCommandsAsync(
-                lateResponseAt,
-                CancellationToken.None));
+        var expired = await runtimeStore.ExpirePendingControllerCommandsAsync(
+            lateResponseAt,
+            CancellationToken.None);
+        Assert.True(expired >= 1);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var dbContext = scope.ServiceProvider.GetRequiredService<FactoryTrafficDbContext>();
+            var commandStatus = await dbContext.ControllerCommands
+                .Where(command => command.Id == commandId)
+                .Select(command => command.Status)
+                .SingleAsync();
+            Assert.Equal("TIMED_OUT", commandStatus);
+        }
 
         var state = runtimeStore.Find(_junctionId!);
         Assert.NotNull(state);

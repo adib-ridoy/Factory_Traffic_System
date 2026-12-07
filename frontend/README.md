@@ -1,32 +1,39 @@
-# React + TypeScript + Vite
+# Factory Traffic Operator Console
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+The React console monitors junction state and queues from `GET /api/junctions`.
+It polls every two seconds and provides telemetry, manual control, controller
+simulation, junction creation, and a concurrent stress test.
 
-Currently, two official plugins are available:
+## Run locally
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+1. Start PostgreSQL and the API from the repository root:
 
-## React Compiler
+   ```powershell
+   dotnet run --project src\FactoryTraffic.Api\FactoryTraffic.Api.csproj --launch-profile http
+   ```
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+   The API listens at `http://localhost:5289`.
 
-## Expanding the Oxlint configuration
+2. In `frontend`, install dependencies if needed and start Vite:
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
+   ```powershell
+   npm install
+   npm run dev
+   ```
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+   Open the local URL printed by Vite. Its `/api` proxy forwards requests to
+   `http://localhost:5289`, so browser CORS configuration is not required.
+
+3. If the API uses a different address, set `VITE_API_PROXY_TARGET` before
+   starting Vite.
+
+## Verify
+
+```powershell
+npm run build
+npm run lint
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+The dashboard displays desired signals separately from controller-confirmed
+actual signals. A newly created junction starts with an unconfirmed all-red
+controller command; submit a controller `ACK` from the console to confirm it.

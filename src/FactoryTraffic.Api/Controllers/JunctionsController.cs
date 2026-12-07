@@ -8,8 +8,20 @@ namespace FactoryTraffic.Api.Controllers;
 
 [ApiController]
 [Route("api/junctions")]
-public sealed class JunctionsController(IJunctionRuntimeStore runtimeStore) : ControllerBase
+public sealed class JunctionsController(
+    IJunctionRuntimeStore runtimeStore,
+    IJunctionDashboardService dashboardService) : ControllerBase
 {
+    /// <summary>Returns every configured junction with its runtime state and queues.</summary>
+    [HttpGet]
+    [ProducesResponseType(typeof(IReadOnlyList<JunctionDashboardResponse>), StatusCodes.Status200OK)]
+    public async Task<ActionResult<IReadOnlyList<JunctionDashboardResponse>>> GetAll(
+        CancellationToken cancellationToken)
+    {
+        var junctions = await dashboardService.GetAllAsync(cancellationToken);
+        return Ok(junctions);
+    }
+
     /// <summary>Registers a junction using its configured directions and movement groups.</summary>
     [HttpPost]
     [ProducesResponseType(typeof(JunctionRuntimeResponse), StatusCodes.Status201Created)]

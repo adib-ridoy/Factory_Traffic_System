@@ -53,22 +53,12 @@ public sealed class JunctionRuntimeStore(
             {
                 await using var dbContext = await contextFactory.CreateDbContextAsync(cancellationToken);
                 await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
-                var junction = await dbContext.Junctions
-                    .FromSqlInterpolated(
-                        $"""
-                        SELECT * FROM "Junctions"
-                        WHERE "Id" = {junctionId}
-                        FOR UPDATE
-                        """)
-                    .SingleOrDefaultAsync(cancellationToken);
-                if (junction is null || string.IsNullOrWhiteSpace(junction.ConfigurationJson))
-                {
-                    await transaction.CommitAsync(cancellationToken);
-                    continue;
-                }
+                await dbContext.Database.ExecuteSqlInterpolatedAsync(
+                    $"SELECT pg_advisory_xact_lock(hashtext({junctionId}))",
+                    cancellationToken);
 
                 var configuration = JunctionRuntimePersistenceMapper.DeserializeConfiguration(
-                    junction.ConfigurationJson);
+                    configurationJson);
                 var persistedState = await dbContext.JunctionStates
                     .FromSqlInterpolated(
                         $"""
@@ -228,7 +218,18 @@ public sealed class JunctionRuntimeStore(
                 junction.IsEnabled = true;
             }
 
-            var state = new JunctionRuntimeState(configuration, updatedAt: now);
+            var initialState = new JunctionRuntimeState(
+                configuration,
+                controllerStatus: ControllerStatus.Pending,
+                updatedAt: now);
+            var state = await PrepareControllerCommandAsync(
+                dbContext,
+                initialState,
+                initialState,
+                now,
+                cancellationToken,
+                force: true,
+                commandType: "INITIAL_SET_ALL_RED");
             var persistedState = await dbContext.JunctionStates
                 .SingleOrDefaultAsync(entity => entity.JunctionId == configuration.Id, cancellationToken);
             if (persistedState is null)
@@ -256,7 +257,13 @@ public sealed class JunctionRuntimeStore(
                 "JUNCTION_REGISTERED",
                 null,
                 ToAuditMode(state.Mode),
-                new { configuration.Name, configuration.Directions, MovementGroups = configuration.MovementGroups },
+                new
+                {
+                    configuration.Name,
+                    configuration.Directions,
+                    MovementGroups = configuration.MovementGroups,
+                    state.PendingControllerCommandId
+                },
                 now));
 
             try

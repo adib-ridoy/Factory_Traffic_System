@@ -41,3 +41,10 @@ before advancing the state machine.
 See [CONTROL_POLICY.md](./CONTROL_POLICY.md) for controller and arbitration
 policies, and [CONCURRENCY.md](./CONCURRENCY.md) for database concurrency
 behavior and multi-instance limitations.
+
+## Operator console
+
+The React console provides live junction monitoring, queue telemetry, operator
+commands, controller simulation, junction configuration, and a concurrent
+stress test. See [frontend/README.md](./frontend/README.md) for local run and
+verification instructions.

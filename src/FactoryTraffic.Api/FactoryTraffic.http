@@ -1,5 +1,8 @@
 @baseUrl = http://localhost:5289
 
+### Operator dashboard
+GET {{baseUrl}}/api/junctions
+
 ### Create a dynamically configured four-way junction
 POST {{baseUrl}}/api/junctions
 Content-Type: application/json
