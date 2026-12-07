@@ -8,26 +8,59 @@ and development project, not certified industrial safety software.
 
 ## Run the whole project with Docker
 
-Install and start Docker Desktop with Docker Compose v2. No .NET SDK, Node.js,
-npm, or PostgreSQL installation is needed on the host. From the repository
-root, run:
+Follow these steps on a new Windows machine. Docker Desktop includes Docker
+Compose; you do not need to install .NET, Node.js, npm, or PostgreSQL on the
+host.
 
-```powershell
-docker compose up
-```
+1. Install Docker Desktop from
+   [docker.com](https://www.docker.com/products/docker-desktop/), then open it
+   and wait until Docker reports that its engine is running.
+2. Get the project from
+   [GitHub](https://github.com/adib-ridoy/Factory_Traffic_System):
+   - **No Git installed:** On the GitHub page, click **Code** → **Download ZIP**,
+     then extract the ZIP using Windows File Explorer.
+   - **Git already installed:** Open PowerShell and run:
 
-Compose builds the API and frontend images, starts PostgreSQL, waits for the
-database health check, applies EF Core migrations, and then starts the API and
-operator console. Open:
+     ```powershell
+     git clone https://github.com/adib-ridoy/Factory_Traffic_System.git
+     ```
 
-- Operator console: <http://localhost:5173>
-- API: <http://localhost:5289>
-- OpenAPI document: <http://localhost:5289/openapi/v1.json>
+3. Open PowerShell in the downloaded or cloned project’s **root folder**. This
+   is the folder containing `docker-compose.yml`, `README.md`, `src`, and
+   `frontend`—not the `src` or `frontend` subfolder. If needed, navigate there
+   (replace the example with the folder where you extracted or cloned it; a
+   downloaded ZIP may have `-main` at the end of its folder name):
 
-The database is stored in the `postgres_data` Docker volume and is preserved
-when containers stop. Stop the services with `Ctrl+C`, or run
-`docker compose down` from another terminal. To rebuild after source changes,
-use `docker compose up --build`.
+   ```powershell
+   Set-Location "C:\path\to\Factory_Traffic_System"
+   ```
+
+   Confirm you are in the right folder:
+
+   ```powershell
+   Test-Path .\docker-compose.yml
+   ```
+
+   It should return `True`.
+4. Start all services from that project root:
+
+   ```powershell
+   docker compose up
+   ```
+
+   On the first run, Compose downloads and builds the images, starts
+   PostgreSQL, waits for it to be ready, applies EF Core migrations, and starts
+   the API and operator console. Leave this terminal open while using the app.
+5. Open the console and API in your browser:
+
+   - Operator console: <http://localhost:5173>
+   - API: <http://localhost:5289>
+   - OpenAPI document: <http://localhost:5289/openapi/v1.json>
+
+6. To stop the services, press **Ctrl+C** in the terminal running Compose. You
+   can also run `docker compose down` from the project root. The database is
+   stored in the `postgres_data` Docker volume and is preserved when containers
+   stop. To rebuild after source changes, use `docker compose up --build`.
 
 The Compose file has development-only database credentials so a fresh local
 setup works without configuration. For a different local password, set
